@@ -12,6 +12,43 @@ import {AlwaysTrueTrustedValidator} from "./mocks/TrustedFactoryMocks.sol";
 
 interface VmEtchX {
     function etch(address target, bytes calldata newRuntime) external;
+    function mockCall(address target, bytes calldata data, bytes memory returnData) external;
+    function clearMockedCalls() external;
+}
+
+/// @dev One venue receipt face at a scheduled key: (amount, executionEpoch,
+/// receipt) exactly as the venue's own getDeposit answers.
+struct ReceiptFace {
+    uint256 amount;
+    uint256 executionEpoch;
+    bytes32 receipt;
+}
+
+/// @dev COMPLETE retention snapshot: the whole materialized Listing tuple,
+/// every receipt face at every scheduled key on BOTH venues, the FD
+/// cursor/accounted-balance/bucket window, call counts, two-sided custody,
+/// all three lister-side allowances and the aggregate liability. A failed
+/// expiry attempt must leave ALL of this unchanged (spec §8.4 identity 4 /
+/// §8.3 full oracles) — not merely the handful of fields an earlier helper
+/// compared.
+struct RetentionSnap {
+    CurveGaugeLister.Listing rec;
+    ReceiptFace[4] votiumFaces;
+    ReceiptFace[4] vmFaces;
+    uint256 fdCursor;
+    uint256 fdAccounted;
+    uint256 fdBucketFloor;
+    uint256[24] fdBuckets;
+    uint256 votiumDeposits;
+    uint256 vmDeposits;
+    uint256 listerBalance;
+    uint256 fdBalance;
+    uint256 allowanceVotium;
+    uint256 allowanceVoteMarket;
+    uint256 allowanceFd;
+    uint256 escrow;
+    address gauge;
+    uint256 listedAt;
 }
 
 /// @dev Caller without any receive arm: settles through the permissionless
@@ -210,6 +247,10 @@ contract HYBRID3ExpiryTest is TestBase {
             _h2SettlePastDeadline(gs[i], counts[i]);
         }
 
+        // expiry + 1: the boundary witness at one second AFTER the deadline,
+        // on its own record (split out for stack relief).
+        _h2ExpiryPlusOne();
+
         // Equality dispatch on a gauge killed BEFORE the deadline but never
         // observed: at/after the deadline the reason is Expired regardless
         // (the flag is not queried; the destination is the same).
@@ -264,6 +305,24 @@ contract HYBRID3ExpiryTest is TestBase {
         } else {
             assertEq(amt0 + uint256(rcpt0), 0, "unfunded quarter never reached the venue");
         }
+    }
+
+    /// @dev Split-out expiry+1 boundary cell of identity 2 (stack relief).
+    /// No late-release grace exists between the deadline and the next tick:
+    /// one second AFTER expiry the same FD-only dispatch as equality holds
+    /// and the release branch stays closed (spec §8.4 identity 2:
+    /// "expiry-1, expiry, expiry+1").
+    function _h2ExpiryPlusOne() private {
+        address gB1 = listFreshAt(T0 + 2 * WEEK);
+        vm.warp(T0 + 2 * WEEK + EXPIRY + 1);
+        _fdSpace();
+        vm.recordLogs();
+        (uint256 rB1, uint256 cB1) = lister.checkpoint(gB1);
+        assertEq(rB1, 0, "expiry+1 releases nothing");
+        assertEq(cB1, FEE, "expiry+1 forfeits the whole remainder");
+        assertEq(uint8(lister.getListing(gB1).status), uint8(CurveGaugeLister.Status.Expired), "Expired at expiry+1");
+        assertEq(lister.confiscate(gB1), 0, "expiry+1 replay is a no-op");
+        assertTrue(hasEventFrom(vm.getRecordedLogs(), address(lister), T_ESCROW_EXPIRED), "expiry+1 EscrowExpired");
     }
 
     // ---------------------------------------------------------------
@@ -346,115 +405,226 @@ contract HYBRID3ExpiryTest is TestBase {
     // ---------------------------------------------------------------
 
     function test_H3_ExpiryFdFailureRetryIsAtomic() public {
+        // Zero-released record.
         address g = listFreshAt(T0);
-        uint256 listed = T0;
-        vm.warp(listed + EXPIRY);
-        uint256 coreBefore = token.balanceOf(address(lister));
-        uint256 fdBefore = token.balanceOf(address(fd));
-        uint256 escrowBefore = lister.totalEscrow();
-        uint256 depositsBefore = votium.depositCount() + voteMarket.depositCount();
+        // Partially released companion: two quarters funded BEFORE its
+        // deadline; every failed expiry attempt must preserve the COMPLETE
+        // before/after state of this partially released listing, including
+        // both spent receipt faces (§8.4 identity 4).
+        address gp = listFreshAt(T0 - 2 * WEEK);
+        vm.warp(T0 - WEEK);
+        (uint256 p1,) = lister.checkpoint(gp);
+        assertEq(p1, QUARTER, "companion quarter one released");
+        vm.warp(T0);
+        (uint256 p2,) = lister.checkpoint(gp);
+        assertEq(p2, QUARTER, "companion quarter two released");
 
-        // Poison matrix — every attempt reverts and the COMPLETE state is
-        // unchanged (record, liability, custody, receipts, allowances, logs).
-        _assertExpiryAttemptReverts(
-            g,
-            "public checkpoint disabled",
-            true,
-            false,
-            false,
-            false,
-            coreBefore,
-            fdBefore,
-            escrowBefore,
-            depositsBefore
-        );
-        _assertExpiryAttemptReverts(
-            g, "strict cooldown", false, true, false, false, coreBefore, fdBefore, escrowBefore, depositsBefore
-        );
-        _assertExpiryAttemptReverts(
-            g, "zero cursor", false, false, true, false, coreBefore, fdBefore, escrowBefore, depositsBefore
-        );
-        _assertExpiryAttemptReverts(
-            g,
-            "future cursor / checkpoint faults",
-            false,
-            false,
-            false,
-            true,
-            coreBefore,
-            fdBefore,
-            escrowBefore,
-            depositsBefore
-        );
+        vm.warp(T0 + EXPIRY); // both records at/after their own deadlines
+
+        RetentionSnap memory base = _captureRetention(g, T0, true);
+        RetentionSnap memory baseP = _captureRetention(gp, T0 - 2 * WEEK, true);
+        assertEq(uint8(baseP.rec.status), uint8(CurveGaugeLister.Status.Active), "companion Active past deadline");
+        assertEq(baseP.rec.released, 2 * QUARTER, "companion released ledger pre-attempt");
+        assertEq(baseP.rec.epochsReleased, 2, "companion funded count pre-attempt");
+
+        // Poison matrix — every attempt reverts and the COMPLETE snapshot
+        // (record tuple, liability, custody, every receipt face, FD
+        // cursor/accounted-balance/buckets, allowances, logs) is unchanged
+        // for BOTH the zero-released and the partially released record.
+        fd.setCanCheckpoint(false);
+        _expectAtomicFail(g, T0, true, "public checkpoint disabled");
+        _expectAtomicFail(gp, T0 - 2 * WEEK, true, "public checkpoint disabled (partial)");
+        fd.setCanCheckpoint(true);
+
+        fd.setLastTokenTime(block.timestamp);
+        _expectAtomicFail(g, T0, true, "strict cooldown");
+        _expectAtomicFail(gp, T0 - 2 * WEEK, true, "strict cooldown (partial)");
+        fd.setLastTokenTime(T0);
+
+        fd.setLastTokenTime(0);
+        _expectAtomicFail(g, T0, true, "zero cursor");
+        _expectAtomicFail(gp, T0 - 2 * WEEK, true, "zero cursor (partial)");
+        fd.setLastTokenTime(T0);
+
+        fd.setLastTokenTime(block.timestamp + WEEK);
+        _expectAtomicFail(g, T0, true, "future cursor");
+        _expectAtomicFail(gp, T0 - 2 * WEEK, true, "future cursor (partial)");
+        fd.setLastTokenTime(T0);
 
         // Missing checkpoint progress (no-op checkpoint) and cursor-only
-        // false success are caught by the postconditions.
+        // false success are caught by the mandatory postconditions.
         fd.setCheckpointMode(1);
-        _expectAtomicFail(g, coreBefore, fdBefore, escrowBefore, depositsBefore, "no-op checkpoint");
+        _expectAtomicFail(g, T0, true, "no-op checkpoint");
+        _expectAtomicFail(gp, T0 - 2 * WEEK, true, "no-op checkpoint (partial)");
         fd.setCheckpointMode(2);
-        _expectAtomicFail(g, coreBefore, fdBefore, escrowBefore, depositsBefore, "cursor-only checkpoint");
+        _expectAtomicFail(g, T0, true, "cursor-only checkpoint");
+        _expectAtomicFail(gp, T0 - 2 * WEEK, true, "cursor-only checkpoint (partial)");
         fd.setCheckpointMode(0);
 
         // Short transfer: a taxed transfer that delivers less than debited
         // fails the two-sided custody check.
         token.setTransferBehavior(10, false, false); // 0.1% burn
-        vm.expectRevert(CurveGaugeLister.ConfiscationDeltaMismatch.selector);
-        lister.checkpoint(g);
+        _expectAtomicFail(g, T0, true, "short transfer");
+        _expectAtomicFail(gp, T0 - 2 * WEEK, true, "short transfer (partial)");
         token.setTransferBehavior(0, false, false);
-        _assertCompleteRetention(g, coreBefore, fdBefore, escrowBefore, depositsBefore, "short transfer");
 
-        // Direct eligible retry terminalizes ONCE: fresh cursor, all faults
-        // cleared, then success, then no-op replays.
+        _h4DestinationFaults(g, gp, base, baseP);
+        _h4CompletionRetries(g, gp, base, baseP);
+    }
+
+    /// @dev Identity 4 tail part one (stack relief): the three destination
+    /// cells the conformance ruling named — stale/week-floor horizon against
+    /// an EXPIRED Active record, runtime wrong-token FD and no-code FD —
+    /// each with complete retention. The retained Settlement stale/horizon
+    /// tests keep listings below expiry to preserve the KILL branch; they
+    /// are not reused as this matrix (§8.3/§8.4 identity 4). Runtime
+    /// destination failure here is distinct from the constructor rejection
+    /// exercised in identity 3.
+    function _h4DestinationFaults(address g, address gp, RetentionSnap memory base, RetentionSnap memory baseP)
+        private
+    {
+        // 40-week-stale week-floor cursor beyond FD_ACCOUNTING_HORIZON_WEEKS.
+        fd.setLastTokenTime((block.timestamp / WEEK) * WEEK - 40 * WEEK);
+        _expectAtomicFail(g, T0, true, "stale/week-floor horizon");
+        _expectAtomicFail(gp, T0 - 2 * WEEK, true, "stale/week-floor horizon (partial)");
+        fd.setLastTokenTime(T0);
+
+        // Runtime WRONG-TOKEN FD: the pinned destination starts honest and
+        // is intercepted into returning a foreign token only at settlement
+        // read time. Step 1 refuses before any transfer or checkpoint.
+        bytes memory tokenCalldata = abi.encodeWithSignature("token()");
+        vmx.mockCall(address(fd), tokenCalldata, abi.encode(address(new MockERC20(18))));
+        _expectAtomicFail(g, T0, true, "runtime wrong-token FD");
+        _expectAtomicFail(gp, T0 - 2 * WEEK, true, "runtime wrong-token FD (partial)");
+        vmx.clearMockedCalls();
+
+        // NO-CODE FD: the destination runtime is etched away (captured code
+        // restored afterwards); step 1 refuses before any external read.
+        bytes memory fdCode = address(fd).code;
+        require(fdCode.length > 0, "FD had runtime to capture");
+        vmx.etch(address(fd), "");
+        _expectAtomicFail(g, T0, false, "no-code FD");
+        _expectAtomicFail(gp, T0 - 2 * WEEK, false, "no-code FD (partial)");
+        vmx.etch(address(fd), fdCode);
+        require(address(fd).code.length > 0, "FD runtime restored");
+        // The etch round-trip left the destination's own accounting state
+        // exactly as the clean baseline recorded it.
+        assertEq(fd.last_token_time(), base.fdCursor, "FD cursor survived the etch round-trip");
+        assertEq(fd.token_last_balance(), base.fdAccounted, "FD accounted balance survived the etch round-trip");
+    }
+
+    /// @dev Identity 4 tail part two (stack relief): direct eligible retry
+    /// terminalizes each record ONCE — full fee for the zero-released
+    /// record, exactly the unspent remainder for the partially released
+    // companion, whose spent quarters and receipt faces survive intact —
+    /// followed by pure no-op replays.
+    function _h4CompletionRetries(address g, address gp, RetentionSnap memory base, RetentionSnap memory baseP)
+        private
+    {
+        _h4RetryZeroReleased(g, base);
+        _h4RetryPartial(gp, baseP);
+    }
+
+    function _h4RetryZeroReleased(address g, RetentionSnap memory base) private {
         _fdSpace();
         vm.recordLogs();
         (uint256 r2, uint256 c2) = lister.checkpoint(g);
         Vm.Log[] memory okLogs = vm.getRecordedLogs();
         assertEq(r2, 0, "retry releases nothing");
         assertEq(c2, FEE, "retry forfeits the whole remainder");
-        assertEq(token.balanceOf(address(fd)), fdBefore + FEE, "exact FD credit");
-        assertEq(token.balanceOf(address(lister)), coreBefore - FEE, "exact core debit");
+        assertEq(token.balanceOf(address(fd)), base.fdBalance + FEE, "exact FD credit");
+        assertEq(token.balanceOf(address(lister)), base.listerBalance - FEE, "exact core debit");
         assertEq(uint8(lister.getListing(g).status), uint8(CurveGaugeLister.Status.Expired), "terminal Expired");
         assertTrue(hasEventFrom(okLogs, address(lister), T_ESCROW_EXPIRED), "one EscrowExpired");
         assertEq(countEvents(okLogs, address(lister), T_ESCROW_EXPIRED), 1, "exactly one expiry event");
         assertTrue(hasEventFrom(okLogs, address(lister), T_FEE_CHECKPOINT_RESULT), "accounting success event");
+        assertEq(fd.last_token_time(), block.timestamp, "cursor accounted in-tx");
+        assertEq(fd.token_last_balance(), token.balanceOf(address(fd)), "accounted balance equals custody");
 
         (uint256 r3, uint256 c3) = lister.checkpoint(g);
         assertEq(r3 + c3, 0, "replay no-op");
         assertEq(lister.confiscate(g), 0, "replay confiscate no-op");
-        assertEq(token.balanceOf(address(fd)), fdBefore + FEE, "no double payment");
+        assertEq(token.balanceOf(address(fd)), base.fdBalance + FEE, "no double payment");
     }
 
-    /// @dev One poisoned expiry-settlement attempt with COMPLETE retention
-    /// assertions (record/liability/custody/receipts/allowances/logs).
-    function _assertExpiryAttemptReverts(
-        address g,
-        string memory why,
-        bool disablePublic,
-        bool cooldown,
-        bool zeroCursor,
-        bool futureCursor,
-        uint256 coreBefore,
-        uint256 fdBefore,
-        uint256 escrowBefore,
-        uint256 depositsBefore
-    ) private {
-        if (disablePublic) fd.setCanCheckpoint(false);
-        if (cooldown) fd.setLastTokenTime(block.timestamp);
-        if (zeroCursor) fd.setLastTokenTime(0);
-        if (futureCursor) fd.setLastTokenTime(block.timestamp + WEEK);
-        _expectAtomicFail(g, coreBefore, fdBefore, escrowBefore, depositsBefore, why);
-        if (disablePublic) fd.setCanCheckpoint(true);
-        if (cooldown || zeroCursor || futureCursor) fd.setLastTokenTime(T0);
+    function _h4RetryPartial(address gp, RetentionSnap memory baseP) private {
+        // Partial companion: exactly the still-unspent remainder is
+        // forfeited; the two released quarters, both receipt faces and the
+        // venue custody recorded in baseP stay untouched.
+        _fdSpace();
+        vm.recordLogs();
+        (uint256 r4, uint256 c4) = lister.checkpoint(gp);
+        Vm.Log[] memory okLogsP = vm.getRecordedLogs();
+        assertEq(r4, 0, "companion retry releases nothing");
+        assertEq(c4, FEE - 2 * QUARTER, "companion forfeits exactly the unspent remainder");
+        assertEq(uint8(lister.getListing(gp).status), uint8(CurveGaugeLister.Status.Expired), "companion Expired");
+        assertEq(countEvents(okLogsP, address(lister), T_ESCROW_EXPIRED), 1, "one EscrowExpired for companion");
+        CurveGaugeLister.Listing memory finP = lister.getListing(gp);
+        assertEq(finP.released, 2 * QUARTER, "companion spent quarters unchanged");
+        assertEq(finP.confiscated, FEE - 2 * QUARTER, "companion confiscated ledger");
+        assertEq(finP.remaining, 0, "companion liability cleared");
+        assertEq(lister.totalEscrow(), 0, "aggregate liability cleared");
+        assertEq(token.balanceOf(address(fd)), baseP.fdBalance + FEE + (FEE - 2 * QUARTER), "companion FD credit");
+        (ReceiptFace[4] memory vNow, ReceiptFace[4] memory mNow) = _venueFaces(gp, T0 - 2 * WEEK);
+        assertEq(
+            keccak256(abi.encode(vNow, mNow)),
+            keccak256(abi.encode(baseP.votiumFaces, baseP.vmFaces)),
+            "companion receipt faces preserved through completion"
+        );
+
+        (uint256 r5, uint256 c5) = lister.checkpoint(gp);
+        assertEq(r5 + c5, 0, "companion replay no-op");
+        assertEq(lister.confiscate(gp), 0, "companion confiscate replay zero");
     }
 
-    function _expectAtomicFail(
-        address g,
-        uint256 coreBefore,
-        uint256 fdBefore,
-        uint256 escrowBefore,
-        uint256 depositsBefore,
-        string memory why
-    ) private {
+    /// @dev Every receipt face at every scheduled key on both venues.
+    function _venueFaces(address g, uint256 listedTs)
+        private
+        view
+        returns (ReceiptFace[4] memory v, ReceiptFace[4] memory m)
+    {
+        uint256 anchor = (listedTs / WEEK) * WEEK;
+        for (uint256 k = 1; k <= 4; ++k) {
+            (v[k - 1].amount, v[k - 1].executionEpoch, v[k - 1].receipt) = votium.getDeposit(g, anchor + k * WEEK);
+            (m[k - 1].amount, m[k - 1].executionEpoch, m[k - 1].receipt) = voteMarket.getDeposit(g, anchor + k * WEEK);
+        }
+    }
+
+    function _captureRetention(address g, uint256 listedTs, bool fdReadable)
+        private
+        view
+        returns (RetentionSnap memory s)
+    {
+        s.gauge = g;
+        s.listedAt = listedTs;
+        s.rec = lister.getListing(g);
+        (s.votiumFaces, s.vmFaces) = _venueFaces(g, listedTs);
+        if (fdReadable) {
+            s.fdCursor = fd.last_token_time();
+            s.fdAccounted = fd.token_last_balance();
+            s.fdBucketFloor = (s.fdCursor / WEEK) * WEEK;
+            for (uint256 i = 0; i < 24; ++i) {
+                s.fdBuckets[i] = fd.tokens_per_week(s.fdBucketFloor + i * WEEK);
+            }
+        }
+        s.votiumDeposits = votium.depositCount();
+        s.vmDeposits = voteMarket.depositCount();
+        s.listerBalance = token.balanceOf(address(lister));
+        s.fdBalance = token.balanceOf(address(fd));
+        s.allowanceVotium = token.allowance(address(lister), address(votium));
+        s.allowanceVoteMarket = token.allowance(address(lister), address(voteMarket));
+        s.allowanceFd = token.allowance(address(lister), address(fd));
+        s.escrow = lister.totalEscrow();
+    }
+
+    /// @dev One poisoned expiry-settlement attempt: capture the COMPLETE
+    /// snapshot after the fixture fault is armed (so fixture-side cursor
+    /// overrides are the compared baseline), require the call to revert with
+    /// NO terminal/accounting/release event, and require every captured
+    /// field — record tuple, liability, custody, every receipt face, FD
+    /// cursor/accounted-balance/buckets, allowances — to be unchanged.
+    function _expectAtomicFail(address g, uint256 listedTs, bool fdReadable, string memory why) private {
+        RetentionSnap memory s = _captureRetention(g, listedTs, fdReadable);
         vm.recordLogs();
         (bool ok, bytes memory ret) = address(lister).call(abi.encodeCall(CurveGaugeLister.checkpoint, (g)));
         Vm.Log[] memory logs = vm.getRecordedLogs();
@@ -465,33 +635,59 @@ contract HYBRID3ExpiryTest is TestBase {
             countEvents(logs, address(lister), T_FEE_CHECKPOINT_RESULT), 0, "no accounting event on failed attempt"
         );
         assertEq(countEvents(logs, address(lister), T_QUARTER_RELEASED), 0, "no release event on failed attempt");
-        _assertCompleteRetention(g, coreBefore, fdBefore, escrowBefore, depositsBefore, why);
+        _assertRetention(s, fdReadable, why);
         ret;
     }
 
-    function _assertCompleteRetention(
-        address g,
-        uint256 coreBefore,
-        uint256 fdBefore,
-        uint256 escrowBefore,
-        uint256 depositsBefore,
-        string memory why
-    ) private {
-        CurveGaugeLister.Listing memory rec = lister.getListing(g);
+    function _assertRetention(RetentionSnap memory s, bool fdReadable, string memory why) private view {
+        CurveGaugeLister.Listing memory nowRec = lister.getListing(s.gauge);
         assertEq(
-            uint8(rec.status), uint8(CurveGaugeLister.Status.Active), "still Active: no completion without accounting"
+            keccak256(abi.encode(nowRec)),
+            keccak256(abi.encode(s.rec)),
+            string(abi.encodePacked("complete Listing tuple unchanged: ", why))
         );
-        assertEq(rec.listedAt, T0, "listedAt unchanged");
-        assertEq(rec.expiryAt, T0 + EXPIRY, "expiryAt unchanged");
-        assertEq(rec.remaining, FEE, "full remaining liability retained");
-        assertEq(rec.confiscated, 0, "no partial confiscation");
-        assertEq(lister.totalEscrow(), escrowBefore, "aggregate liability unchanged");
-        assertEq(token.balanceOf(address(lister)), coreBefore, "core custody unchanged");
-        assertEq(token.balanceOf(address(fd)), fdBefore, "FD custody unchanged");
-        assertEq(votium.depositCount() + voteMarket.depositCount(), depositsBefore, "receipts unchanged");
-        assertEq(token.allowance(address(lister), address(votium)), 0, "no residual votium allowance");
-        assertEq(token.allowance(address(lister), address(voteMarket)), 0, "no residual votemarket allowance");
-        why;
+        assertEq(uint8(nowRec.status), uint8(s.rec.status), "status unchanged");
+        assertEq(nowRec.remaining, s.rec.remaining, "remaining liability unchanged");
+        assertEq(nowRec.released, s.rec.released, "released ledger unchanged");
+        assertEq(nowRec.confiscated, s.rec.confiscated, "confiscated ledger unchanged");
+        assertEq(uint256(nowRec.epochsReleased), uint256(s.rec.epochsReleased), "funded count unchanged");
+        assertEq(uint256(nowRec.deposited), uint256(s.rec.deposited), "deposited unchanged");
+        assertEq(nowRec.listedAt, s.listedAt, "listedAt unchanged");
+        assertEq(nowRec.expiryAt, s.listedAt + EXPIRY, "expiryAt unchanged");
+        assertEq(nowRec.payer, s.rec.payer, "payer unchanged");
+        assertEq(nowRec.gaugeType, s.rec.gaugeType, "gaugeType unchanged");
+        assertEq(nowRec.votium, s.rec.votium, "frozen votium unchanged");
+        assertEq(nowRec.voteMarket, s.rec.voteMarket, "frozen votemarket unchanged");
+        assertEq(uint256(nowRec.votiumBps), uint256(s.rec.votiumBps), "frozen split unchanged");
+        (ReceiptFace[4] memory v, ReceiptFace[4] memory m) = _venueFaces(s.gauge, s.listedAt);
+        assertEq(
+            keccak256(abi.encode(v, m)),
+            keccak256(abi.encode(s.votiumFaces, s.vmFaces)),
+            string(abi.encodePacked("every receipt face unchanged: ", why))
+        );
+        assertEq(votium.depositCount(), s.votiumDeposits, "votium call count unchanged");
+        assertEq(voteMarket.depositCount(), s.vmDeposits, "votemarket call count unchanged");
+        assertEq(token.balanceOf(address(lister)), s.listerBalance, "core custody unchanged");
+        assertEq(token.balanceOf(address(fd)), s.fdBalance, "FD custody unchanged");
+        assertEq(lister.totalEscrow(), s.escrow, "aggregate liability unchanged");
+        assertEq(token.allowance(address(lister), address(votium)), s.allowanceVotium, "no residual votium allowance");
+        assertEq(
+            token.allowance(address(lister), address(voteMarket)),
+            s.allowanceVoteMarket,
+            "no residual votemarket allowance"
+        );
+        assertEq(token.allowance(address(lister), address(fd)), s.allowanceFd, "no residual FD allowance");
+        if (fdReadable) {
+            assertEq(fd.last_token_time(), s.fdCursor, "FD cursor unchanged");
+            assertEq(fd.token_last_balance(), s.fdAccounted, "FD accounted balance unchanged");
+            for (uint256 i = 0; i < 24; ++i) {
+                assertEq(
+                    fd.tokens_per_week(s.fdBucketFloor + i * WEEK),
+                    s.fdBuckets[i],
+                    string(abi.encodePacked("FD bucket unchanged: ", why))
+                );
+            }
+        }
     }
 
     // ---------------------------------------------------------------
@@ -516,7 +712,7 @@ contract HYBRID3ExpiryTest is TestBase {
         (, uint256 c2) = lister.checkpoint(gStranger);
         assertEq(c2, FEE, "stranger settles");
         _fdSpace();
-        uint256 c3 = lister.confiscate(gDao);
+        _h5DaoCallerCell(gDao);
         // A no-receive contract settles through a plain external call.
         _fdSpace();
         (bool cok, bytes memory cret) = outsider.settle(address(lister), gContract);
@@ -524,7 +720,6 @@ contract HYBRID3ExpiryTest is TestBase {
         (uint256 rC, uint256 ccC) = abi.decode(cret, (uint256, uint256));
         assertEq(rC, 0, "contract caller released nothing");
         assertEq(ccC, FEE, "contract caller forfeited");
-        c3;
         assertEq(token.balanceOf(address(stranger)), 0, "no caller reward");
         assertEq(address(outsider).balance, 0, "no caller payment");
         assertEq(address(lister).balance, 0, "core holds no ETH");
@@ -557,6 +752,25 @@ contract HYBRID3ExpiryTest is TestBase {
 
         // Terminal external-read poison is ignored for ALL terminal states.
         _h5TerminalNoRead(gPayer, gStranger, gDao, gContract, gFrozen);
+    }
+
+    /// @dev Split-out DAO-caller cell of identity 5 (stack relief): the
+    /// settled call is made BY daoOwner — a distinct address established in
+    /// setup, not the test contract itself — and the prescribed forfeiture
+    /// is asserted, never discarded (spec §8.4 identity 5).
+    function _h5DaoCallerCell(address gauge) private {
+        uint256 fdBeforeDao = token.balanceOf(address(fd));
+        uint256 daoTokenBefore = token.balanceOf(daoOwner);
+        vm.prank(daoOwner);
+        uint256 c3 = lister.confiscate(gauge);
+        assertEq(c3, FEE, "DAO caller settles with the prescribed full forfeiture");
+        assertEq(
+            uint8(lister.getListing(gauge).status),
+            uint8(CurveGaugeLister.Status.Expired),
+            "DAO call terminalizes Expired"
+        );
+        assertEq(token.balanceOf(address(fd)) - fdBeforeDao, FEE, "DAO call credited the FD exactly");
+        assertEq(token.balanceOf(daoOwner), daoTokenBefore, "DAO caller received no reward");
     }
 
     /// @dev Split-out tail of identity 5 (stack relief): with EVERY

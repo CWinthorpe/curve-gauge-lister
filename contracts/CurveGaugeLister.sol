@@ -843,8 +843,11 @@ contract CurveGaugeLister {
     /// initial, per-tranche reread, confiscate, releasable) and the
     /// admission liveness gate. A read/ABI failure bubbles up and reverts;
     /// it is neither a kill nor permission to release. The flag is NOT read
-    /// on the at/after-deadline expiry branch (named exception, §2.2) and
-    /// never revalidated for an already-admitted listing.
+    /// on the at/after-deadline expiry branch (named exception, §2.2),
+    /// while every pre-expiry settlement read above revalidates it live for
+    /// the already-admitted listing. Admission-only validation (never
+    /// rechecked at settlement) belongs to the trusted gauge validator
+    /// (H3-A03), not to the kill flag.
     function _gaugeKilled(address gauge) private view returns (bool) {
         return ICurveGauge(gauge).is_killed();
     }

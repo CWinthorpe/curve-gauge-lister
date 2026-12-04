@@ -2602,6 +2602,266 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         _f11Handback(r, l);
     }
 
+    // ------------------------------------------------------------------
+    // F11b (HYBRID3 conformance residual 2) — selected Paris artifact
+    // through the REAL Voting/Agent transport, reseating-inclusive
+    // ------------------------------------------------------------------
+
+    /// @notice H3-R02 closure (plans/HYBRID3-SPEC.md:238, package 6,
+    /// §8.4 fork identity "same lifecycle against canonical C, selected
+    /// production artifact and genuine DAO/Agent paths; stale grants do not
+    /// revive"): the SELECTED Paris runtime bytes (bound by
+    /// _installParisArtifact: 3,806 decoded deployed bytes, getter AND
+    /// embedded-literal immutables) are installed, served, retired,
+    /// CANONICALLY RESEATED, kept closed against stale adders and positive
+    /// grants at C.admin()==R, driven for DAO add/type/weight control, and
+    /// given a fresh onward handback — with EVERY governance action
+    /// executed through the real Voting→CallsScript→Agent transport
+    /// (genuine ballots, not prank/startPrank DAO impersonation). The
+    /// Cancun-analog (F08b) and first-handback (F11) credits stay intact
+    /// and separate; this identity composes the expressly required whole
+    /// sequence on the selected artifact. No forceAdmin, no vm.store, no
+    /// L/R-as-EOA bypass. D impersonation here is disclosed lower-level
+    /// mechanics of lister-owner housekeeping only, never a production
+    /// transaction.
+    function test_Fork_H3_SelectedParisReseatThroughRealTransport() public {
+        _freshFork();
+        _assertActorsDistinct();
+        GaugeControllerAdmin r = _installParisArtifact();
+        require(address(r).code.length == 3806, "FORK_PARIS_RESEAT selected Paris runtime");
+        CurveGaugeLister l = _f11Compose(r);
+        address staleAdder = actor("h3-paris-stale-adder");
+
+        _h3psInstallAndServe(r, l, staleAdder);
+        _h3psRetireAndReseat(r, l);
+        _h3psRefusalsControlAndOnward(r, staleAdder);
+    }
+
+    /// @dev Phase 1+2: genuine-ballot install (C two-step plus both grants
+    /// in ONE atomic script) and paid service through the granted adder on
+    /// the canonical controller.
+    function _h3psInstallAndServe(GaugeControllerAdmin r, CurveGaugeLister l, address staleAdder) internal {
+        require(!_isRegistered(GAUGE_PRIMARY), "FORK_PARIS_RESEAT primary candidate availability");
+        Action[] memory install = new Action[](4);
+        install[0] = Action(
+            DAO, _agentCalldata(CONTROLLER, abi.encodeWithSelector(_c().commit_transfer_ownership.selector, address(r)))
+        );
+        install[1] =
+            Action(DAO, _agentCalldata(CONTROLLER, abi.encodeWithSelector(_c().apply_transfer_ownership.selector)));
+        install[2] = Action(
+            DAO,
+            _agentCalldata(address(r), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, address(l), true))
+        );
+        install[3] = Action(
+            DAO,
+            _agentCalldata(address(r), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, staleAdder, true))
+        );
+        _bindExpectedCalls(install);
+        _runGovernanceVote(install, "h3-paris-reseat install", 2);
+
+        assertEq(_c().admin(), address(r), "FORK_PARIS_RESEAT seated by genuine vote");
+        assertTrue(!r.retired(), "FORK_PARIS_RESEAT active after real-transport install");
+        assertTrue(r.isAdder(address(l)), "FORK_PARIS_RESEAT lister granted by genuine vote");
+        assertTrue(r.isAdder(staleAdder), "FORK_PARIS_RESEAT stale adder granted pre-retirement by genuine vote");
+        require(address(r).code.length == 3806, "FORK_PARIS_RESEAT still selected runtime after install");
+
+        // SERVICE: the paid lane through the granted adder — the lister's
+        // add effects traverse the selected router into canonical C.
+        _activate(l);
+        _fundPayer(payer(), 1);
+        _approveFee(address(l));
+        fvm.prank(payer());
+        l.listGauge(GAUGE_PRIMARY);
+        assertTrue(_isRegistered(GAUGE_PRIMARY), "FORK_PARIS_RESEAT paid service through seated Paris router");
+        _assertI128Eq(
+            _c().gauge_types(GAUGE_PRIMARY), int128(0), "FORK_PARIS_RESEAT canonical type 0 via selected router"
+        );
+        assertEq(_c().get_gauge_weight(GAUGE_PRIMARY), 0, "FORK_PARIS_RESEAT paid raw zero");
+        assertEq(uint256(l.getListing(GAUGE_PRIMARY).status), 1, "FORK_PARIS_RESEAT Active record");
+    }
+
+    /// @dev Phase 3+4: prescribed handback (revoke L, commit D, apply)
+    /// through the selected instance, then CANONICAL RESEATING of the
+    /// retired selected router by D driving C's own two-step — both legs as
+    /// genuine Voting/Agent ballots.
+    function _h3psRetireAndReseat(GaugeControllerAdmin r, CurveGaugeLister l) internal {
+        Action[] memory handback = new Action[](3);
+        handback[0] = Action(
+            DAO,
+            _agentCalldata(address(r), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, address(l), false))
+        );
+        handback[1] = Action(
+            DAO,
+            _agentCalldata(
+                address(r), abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, DAO)
+            )
+        );
+        handback[2] = Action(
+            DAO,
+            _agentCalldata(address(r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector))
+        );
+        _bindExpectedCalls(handback);
+        _runGovernanceVote(handback, "h3-paris-reseat handback", 2);
+        assertEq(_c().admin(), DAO, "FORK_PARIS_RESEAT handback restored D by genuine vote");
+        assertTrue(r.retired(), "FORK_PARIS_RESEAT retired through real transport");
+        assertFalse(r.isAdder(address(l)), "FORK_PARIS_RESEAT prescribed handback revoked L");
+
+        // CANONICAL RESEATING of the RETIRED selected Paris router through
+        // the same genuine transport (C's own two-step driven by D via the
+        // Agent — no forceAdmin, no storage writes).
+        Action[] memory reseat = new Action[](2);
+        reseat[0] = Action(
+            DAO, _agentCalldata(CONTROLLER, abi.encodeWithSelector(_c().commit_transfer_ownership.selector, address(r)))
+        );
+        reseat[1] =
+            Action(DAO, _agentCalldata(CONTROLLER, abi.encodeWithSelector(_c().apply_transfer_ownership.selector)));
+        _bindExpectedCalls(reseat);
+        _runGovernanceVote(reseat, "h3-paris-reseat canonical", 2);
+        assertEq(_c().admin(), address(r), "FORK_PARIS_RESEAT genuine canonical reseating of the selected artifact");
+        assertTrue(r.retired(), "FORK_PARIS_RESEAT retirement latches across real-transport reseating");
+        require(address(r).code.length == 3806, "FORK_PARIS_RESEAT reseated instance still selected runtime");
+    }
+
+    /// @dev Phase 5+6+7: at C.admin()==R the stale adder and every positive
+    /// grant stay closed (exact Retired bytes, no C effect); D's add/type/
+    /// weight administration works THROUGH the reseated selected router via
+    /// genuine ballots; and a fresh onward handback to a second selected
+    /// Paris instance completes through the same strict shared nomination
+    /// state machine, with the retired instance permanently closed.
+    function _h3psRefusalsControlAndOnward(GaugeControllerAdmin r, address staleAdder) internal {
+        _h3psRefusals(r, staleAdder);
+        _h3psDaoControl(r);
+        _h3psOnward(r, staleAdder);
+    }
+
+    /// @dev Phase 5 (split for stack relief): stale adder and positive
+    /// grant stay closed at C.admin()==R with exact Retired bytes and no C
+    /// effect.
+    function _h3psRefusals(GaugeControllerAdmin r, address staleAdder) internal {
+        bytes32 wantRetired = keccak256(_routerErr(GaugeControllerAdmin.Retired.selector, ""));
+
+        (bool staleAdd, bytes memory staleRet) = _callFromAddr(
+            staleAdder,
+            address(r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.add_gauge.selector, _synthGauge("h3 paris stale add"), int128(0), uint256(0)
+            )
+        );
+        require(
+            !staleAdd && keccak256(staleRet) == wantRetired,
+            "FORK_PARIS_RESEAT stale grant closed after real-transport reseating"
+        );
+        assertTrue(r.isAdder(staleAdder), "FORK_PARIS_RESEAT stored flag is history");
+        require(!_isRegistered(_synthGauge("h3 paris stale add")), "FORK_PARIS_RESEAT refused stale add hit C");
+
+        (bool grantOk, bytes memory grantRet) =
+            _callFromAddr(DAO, address(r), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, rando(), true));
+        require(
+            !grantOk && keccak256(grantRet) == wantRetired,
+            "FORK_PARIS_RESEAT positive grant refused on the reseated retired router"
+        );
+        assertFalse(r.isAdder(rando()), "FORK_PARIS_RESEAT refused grant wrote nothing");
+    }
+
+    /// @dev Phase 6 (split for stack relief): D's add/type/weight
+    /// administration through the reseated selected router via ONE genuine
+    /// grouped ballot over the real transport, with exact canonical
+    /// readbacks.
+    function _h3psDaoControl(GaugeControllerAdmin r) internal {
+        address dAdded = _synthGauge("h3 paris reseat d add");
+        int128 typesBefore = _c().n_gauge_types();
+        Action[] memory control = new Action[](3);
+        control[0] = Action(
+            DAO,
+            _agentCalldata(
+                address(r),
+                abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, dAdded, int128(1), uint256(31337))
+            )
+        );
+        control[1] = Action(
+            DAO,
+            _agentCalldata(
+                address(r),
+                abi.encodeWithSelector(
+                    GaugeControllerAdmin.execute.selector,
+                    abi.encodeWithSignature("add_type(string)", "h3-paris-reseat-type")
+                )
+            )
+        );
+        control[2] = Action(
+            DAO,
+            _agentCalldata(
+                address(r),
+                abi.encodeWithSelector(
+                    GaugeControllerAdmin.execute.selector,
+                    abi.encodeWithSignature("change_type_weight(int128,uint256)", int128(1), uint256(77))
+                )
+            )
+        );
+        _bindExpectedCalls(control);
+        _runGovernanceVote(control, "h3-paris-reseat dao control", 2);
+        assertTrue(_isRegistered(dAdded), "FORK_PARIS_RESEAT D add accepted at reseated canonical position");
+        _assertI128Eq(
+            _c().gauge_types(dAdded), int128(1), "FORK_PARIS_RESEAT independent nonzero type forwarded exactly"
+        );
+        assertEq(_c().get_gauge_weight(dAdded), 31337, "FORK_PARIS_RESEAT exact add weight forwarded");
+        _assertI128Eq(_c().n_gauge_types(), typesBefore + 1, "FORK_PARIS_RESEAT add_type advanced the canonical bound");
+        assertEq(r_type_weight(int128(1)), 77, "FORK_PARIS_RESEAT change_type_weight forwarded and read back");
+    }
+
+    /// @dev Phase 7 (split for stack relief): fresh onward handback to a
+    /// second selected Paris instance through the same strict state
+    /// machine, successor service, and the retired instance's permanent
+    /// closure.
+    function _h3psOnward(GaugeControllerAdmin r, address staleAdder) internal {
+        GaugeControllerAdmin r3 = _installParisArtifact();
+        address onwardAdder = actor("h3 paris onward adder");
+        Action[] memory onward = new Action[](3);
+        onward[0] = Action(
+            DAO,
+            _agentCalldata(
+                address(r), abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, address(r3))
+            )
+        );
+        onward[1] = Action(
+            DAO,
+            _agentCalldata(address(r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector))
+        );
+        onward[2] = Action(
+            DAO,
+            _agentCalldata(address(r3), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, onwardAdder, true))
+        );
+        _bindExpectedCalls(onward);
+        _runGovernanceVote(onward, "h3-paris-reseat onward", 2);
+        assertEq(
+            _c().admin(),
+            address(r3),
+            "FORK_PARIS_RESEAT fresh onward handback completed from the retired reseated selected router"
+        );
+        assertEq(r.pendingControllerAdmin(), address(0), "FORK_PARIS_RESEAT nominee cleared");
+        assertTrue(r3.isAdder(onwardAdder), "FORK_PARIS_RESEAT successor granted by the same genuine ballot");
+        address onwardAdd = _synthGauge("h3 paris onward add");
+        fvm.prank(onwardAdder);
+        r3.add_gauge(onwardAdd, int128(0), uint256(5));
+        assertTrue(_isRegistered(onwardAdd), "FORK_PARIS_RESEAT successor router serves delegated adds");
+
+        // The retired selected instance stays permanently closed even after
+        // the successor is incumbent: the stale grant never revives.
+        bytes32 wantRetired = keccak256(_routerErr(GaugeControllerAdmin.Retired.selector, ""));
+        (bool lateAdd, bytes memory lateRet) = _callFromAddr(
+            staleAdder,
+            address(r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.add_gauge.selector, _synthGauge("h3 paris late add"), int128(0), uint256(0)
+            )
+        );
+        require(
+            !lateAdd && keccak256(lateRet) == wantRetired,
+            "FORK_PARIS_RESEAT stale grants never revive on the retired selected router"
+        );
+        require(!_isRegistered(_synthGauge("h3 paris late add")), "FORK_PARIS_RESEAT late refused add hit C");
+    }
+
     /// @dev Fresh unchanged L wired to the Paris instance (DEPLOYMENT §1.2)
     /// with real adapters bound by their owners, paused.
     function _f11Compose(GaugeControllerAdmin r) internal returns (CurveGaugeLister l) {

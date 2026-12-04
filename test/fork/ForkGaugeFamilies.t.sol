@@ -9,7 +9,10 @@ import {
     IGaugeVenue,
     IVotiumVenue,
     ICrmmVenue,
-    ILaPosteVenue
+    ILaPosteVenue,
+    ITokenFactoryVenue,
+    IProxyVenue,
+    VenueIncentive
 } from "./ForkFixture.sol";
 import {CurveGaugeLister} from "../../contracts/CurveGaugeLister.sol";
 import {VotiumAdapter} from "../../contracts/adapters/VotiumAdapter.sol";
@@ -43,6 +46,17 @@ interface IFdEligibilityVenue {
     function tokens_per_week(uint256) external view returns (uint256);
 }
 
+/// @dev Root-factory kill authority proxy surface. The stable-to-weth root
+/// factory's owner() resolves at the pin to this CONTRACT proxy (not an EOA),
+/// whose actual authorized kill route is `set_killed(address,bool)`, gated
+/// by `ownership_admin()` / `emergency_admin()` (conformance ruling §1.3;
+/// live-readbacks at receipts/root-proxy-role-readbacks.json).
+interface IRootKillProxyVenue {
+    function set_killed(address gauge, bool killed) external;
+    function ownership_admin() external view returns (address);
+    function emergency_admin() external view returns (address);
+}
+
 /// @title ForkGaugeFamiliesScenarios
 /// @notice RESTATEMENT of the two §3.5 fork identities from
 /// R/test/fork/Mainnet.t.sol (external/wavey-redesign, commit e469003,
@@ -66,6 +80,16 @@ abstract contract ForkGaugeFamiliesScenarios is ForkFixture {
     /// and bound to the actual gauge response; this constant only documents
     /// what the earlier leg saw (never fabricated to satisfy an old shape).
     address internal constant RECOVERED_VAULT_LP = 0x878fC567D55fFc9c3f4ef45296b1b129bca06fe0;
+
+    // ---------------- §3.5(5) real kill authority (bound live) -----------
+    /// @dev Fixed-pin resolution of ROOT_FACTORY.owner(): the root gauge kill
+    /// route is IRootKillProxyVenue(0x017dB2B9...).set_killed(gauge,true)
+    /// authorized by ownership_admin/emergency_admin.
+    address internal constant ROOT_KILL_PROXY = 0x017dB2B92233018973902858B31269Ed071E1D39;
+    /// @dev Fixed-pin resolution of LLAMALEND_FACTORY.admin(): the vault
+    /// gauge kill route is IProxyVenue(0xeDA020b0...).set_killed(gauge)
+    /// authorized by dao/emergency_dao.
+    address internal constant VAULT_KILL_PROXY = 0xeDA020b067872717901916a3B8C724C21f6080d1;
 
     uint8 internal constant ROOT_POLICY_METHOD = 4;
     uint8 internal constant VAULT_POLICY_METHOD = 3;
@@ -232,16 +256,46 @@ abstract contract ForkGaugeFamiliesScenarios is ForkFixture {
         // L1 ingress is NOT destination delivery: the TokenFactory custody is
         // an L1 bridge observation; no L2 claim is made.
         assertEq(IVotiumVenue(VOTIUM).incentivesLength(_maturityRound(0), gauge), lenBefore + 1, "one votium incentive");
-        (,, uint256 vdRound, uint256 vdAmount, bytes32 vdReceipt) = _lastVotiumDeposit(releaseLogs, k.va, gauge);
+        _famVotiumProof(k, gauge, releaseLogs, lenBefore);
+        _famFundEdges(k, gauge, releaseLogs, nonceBefore);
+    }
+
+    /// @dev Split-out Votium proof of phase (4) (stack relief): FULL adapter
+    /// event tuple (nothing discarded) plus the ACTUAL venue-side incentive
+    /// for THIS gauge — gauge-bound campaign parameters per §3.5(4).
+    function _famVotiumProof(RouterKit memory k, address gauge, FVm.Log[] memory releaseLogs, uint256 lenBefore)
+        internal
+    {
+        (address vdGauge, uint256 vdScheduled, uint256 vdRound, uint256 vdAmount, bytes32 vdReceipt) =
+            _lastVotiumDeposit(releaseLogs, k.va, gauge);
+        assertEq(vdGauge, gauge, "votium deposit event gauge binding");
+        assertEq(vdScheduled, _maturity(0), "votium deposit event scheduled epoch");
         assertEq(vdRound, _maturityRound(0), "votium deposit round");
         assertEq(vdAmount, WITNESS_VOTIUM_GROSS, "votium leg gross face");
         assertTrue(vdReceipt != bytes32(0), "votium receipt nonzero");
-        _famFundEdges(k, gauge, releaseLogs);
+        // The entry appended at index lenBefore must carry the net face,
+        // the bound adapter as depositor and the default
+        // no-cap/no-exclusion/no-distribution shape.
+        VenueIncentive memory inc = IVotiumVenue(VOTIUM).viewIncentive(_maturityRound(0), gauge, lenBefore);
+        assertEq(inc.token, CRVUSD, "live incentive token is crvUSD");
+        assertEq(inc.amount, WITNESS_VOTIUM_GROSS - WITNESS_VOTIUM_FEE, "live incentive net face");
+        assertEq(inc.maxPerVote, 0, "live incentive maxPerVote default");
+        assertEq(inc.distributed, 0, "live incentive undistributed");
+        assertEq(inc.recycled, 0, "live incentive unrecycled");
+        assertEq(inc.depositor, address(k.va), "live incentive depositor is the bound Votium adapter");
+        assertEq(inc.excluded.length, 0, "live incentive carries no exclusions");
     }
 
     /// @dev Phase (4) tail (stack relief): adapter baselines, all four
-    /// spending edges cleared, and the keyed campaign record.
-    function _famFundEdges(RouterKit memory k, address gauge, FVm.Log[] memory releaseLogs) internal {
+    /// spending edges cleared, the keyed campaign record, and the REAL
+    /// gauge-bound CRM campaign/message parameters decoded from the actual
+    /// LaPoste MessageSent for THIS family call (§3.5(4): correct
+    /// gauge/scheduledEpoch/round and campaign parameters, ingress
+    /// receipts — the primary-gauge fixture helpers are parameterized by
+    /// the family candidate, never borrowed unbound).
+    function _famFundEdges(RouterKit memory k, address gauge, FVm.Log[] memory releaseLogs, uint256 nonceBefore)
+        internal
+    {
         // Adapter baselines zero and ALL FOUR spending edges cleared.
         assertEq(IErc20Venue(CRVUSD).balanceOf(address(k.va)), 0, "votium adapter at baseline");
         assertEq(IErc20Venue(CRVUSD).balanceOf(address(k.vma)), 0, "votemarket adapter at baseline");
@@ -249,49 +303,169 @@ abstract contract ForkGaugeFamiliesScenarios is ForkFixture {
         assertEq(IErc20Venue(CRVUSD).allowance(address(k.lister), address(k.vma)), 0, "edge 2 zero");
         assertEq(IErc20Venue(CRVUSD).allowance(address(k.va), VOTIUM), 0, "edge 3 zero");
         assertEq(IErc20Venue(CRVUSD).allowance(address(k.vma), CRM), 0, "edge 4 zero");
-        releaseLogs;
-        // Correct gauge/scheduledEpoch/round and campaign parameters;
-        // ingress receipts recorded.
+
+        // Adapter-side keyed campaign record.
         (uint256 mAmt, uint256 mExec, bytes32 mRcpt) = k.vma.getDeposit(gauge, _maturity(0));
         assertEq(mAmt, WITNESS_VM_GROSS, "votemarket leg gross face");
         assertEq(mExec, LISTING_EPOCH + WEEK, "votemarket execution week label");
         assertTrue(mRcpt != bytes32(0), "ingress receipt nonzero");
         assertEq(k.vma.depositCount(), 1, "one campaign deposit record");
+
+        _famMessageProof(k, gauge, releaseLogs, nonceBefore);
+
         // Remaining liability exactly 7500e18.
         assertEq(k.lister.getListing(gauge).remaining, 7500e18, "remaining 7500e18");
         assertEq(k.lister.totalEscrow(), 7500e18, "aggregate liability 7500e18");
     }
 
-    /// @dev Phases (5)-(6): resolve the real kill authority, prove
-    /// unauthorized attempts fail, kill via the actual authorized route
-    /// (disclosed simulation), and permissionlessly forfeit the remainder
-    /// with same-tx FD accounting plus retained earlier receipts.
+    /// @dev Split-out LaPoste/CRM proof (stack relief): the message decoded
+    /// from the actual batch, then the CRM campaign payload fully bound to
+    /// THIS family gauge and this run's adapter.
+    function _famMessageProof(RouterKit memory k, address gauge, FVm.Log[] memory releaseLogs, uint256 nonceBefore)
+        internal
+        view
+    {
+        // LaPoste message: full extraction, then the CRM campaign payload
+        // decoded and bound to THIS family gauge (the retained primary-gauge
+        // helper hard-codes GAUGE_PRIMARY and cannot be borrowed as-is).
+        (bytes32 nonceTopic, bytes32 senderTopic, address msgTo, LpMessage memory message) =
+            _requireMessageSent(releaseLogs);
+        assertEq(uint256(nonceTopic), nonceBefore + 1, "message nonce topic");
+        assertEq(address(uint160(uint256(senderTopic))), CRM, "indexed sender = CRM");
+        assertEq(msgTo, CRM, "log to = CRM");
+        assertEq(message.destinationChainId, VM_DEST_CHAIN_ID, "message destination chain");
+        assertEq(message.to, CRM, "message to = CRM");
+        assertEq(message.sender, CRM, "message sender = CRM (LaPoste msg.sender)");
+        assertEq(message.nonce, nonceBefore + 1, "message nonce");
+        assertEq(message.tokens.length, 1, "one token leg");
+        assertEq(message.tokens[0].tokenAddress, CRVUSD, "locked token = crvUSD");
+        assertEq(message.tokens[0].amount, WITNESS_VM_GROSS, "locked amount");
+        assertEq(message.tokenMetadata.length, 1, "one metadata leg");
+        (string memory nm, string memory sy, uint8 dec) = ITokenFactoryVenue(TOKEN_FACTORY).getTokenMetadata(CRVUSD);
+        _assertStringEq(message.tokenMetadata[0].name, nm, "real tokenFactory metadata name");
+        _assertStringEq(message.tokenMetadata[0].symbol, sy, "real tokenFactory metadata symbol");
+        assertEq(uint256(message.tokenMetadata[0].decimals), uint256(dec), "real tokenFactory metadata decimals");
+        assertEq(uint256(dec), 18, "crvUSD metadata decimals");
+
+        CrmPayload memory payload = abi.decode(message.payload, (CrmPayload));
+        assertEq(uint256(payload.actionType), 0, "action CREATE_CAMPAIGN");
+        assertEq(payload.sender, address(k.vma), "payload sender = this run's adapter");
+        assertEq(payload.votemarket, VM_DESTINATION, "payload destination platform");
+
+        ICrmmVenue.CampaignParams memory p = abi.decode(payload.parameters, (ICrmmVenue.CampaignParams));
+        assertEq(p.chainId, FORK_CHAIN_ID, "campaign params source chain 1");
+        assertEq(p.gauge, gauge, "campaign params gauge bound to the family candidate");
+        assertEq(p.manager, address(k.vma), "campaign params manager = this run's adapter");
+        assertEq(p.rewardToken, CRVUSD, "campaign params reward token");
+        assertEq(uint256(p.numberOfPeriods), 2, "campaign params two periods");
+        assertEq(p.maxRewardPerVote, k.vma.maxRewardPerVote(), "configured positive cap");
+        assertEq(p.totalRewardAmount, WITNESS_VM_GROSS, "campaign gross");
+        assertEq(p.addresses.length, 0, "empty exclusion addresses");
+        assertEq(p.hook, address(0), "zero hook");
+        assertFalse(p.isWhitelist, "no whitelist campaign");
+        assertEq(_countLogs(releaseLogs, CRM, T_CAMPAIGN_PAYLOAD_SENT), 1, "real CampaignCreationPayloadSent");
+    }
+
+    /// @dev Phases (5)-(6): resolve the REAL kill authority — the factory's
+    /// owner()/admin() resolve to CONTRACT proxies whose intervening
+    /// governance roles are bound live and traversed via the ACTUAL
+    /// authorized call route (§3.5 requirement 5). Payer AND an ordinary
+    /// outsider must fail behaviorally on both the direct gauge route and
+    /// the proxy route (exact access-denial bytes, flag stays false). The
+    /// authorized kill impersonates a resolved role holder and is DISCLOSED
+    /// as a fork scenario, not proof that production governance executed
+    /// it. Then permissionlessly forfeit the remainder with same-tx FD
+    /// accounting plus retained earlier receipts.
     function _famKillAndForfeit(RouterKit memory k, address gauge, address expectedFactory, uint8 expectedMethod)
         internal
     {
-        address killer;
-        if (expectedMethod == ROOT_POLICY_METHOD) {
-            killer = IRootFactoryVenue(expectedFactory).owner();
-        } else {
-            killer = ILlamaLendFactoryVenue(expectedFactory).admin();
-        }
-        assertTrue(killer != address(0) && killer != payer() && killer != strangerAddr(), "resolved kill authority");
-        // Unauthorized kill attempts fail (payer, outsider).
-        fvm.prank(payer());
-        try IGaugeVenue(gauge).set_killed(true) {
-            assertTrue(false, "payer killed the gauge");
-        } catch (bytes memory kr) {
-            require(kr.length >= 0, "unauthorized kill reverted");
-        }
-        assertFalse(IGaugeVenue(gauge).is_killed(), "still live after unauthorized attempts");
+        bool isRoot = expectedMethod == ROOT_POLICY_METHOD;
+        address authority =
+            isRoot ? IRootFactoryVenue(expectedFactory).owner() : ILlamaLendFactoryVenue(expectedFactory).admin();
+        assertEq(
+            authority,
+            isRoot ? ROOT_KILL_PROXY : VAULT_KILL_PROXY,
+            "kill authority resolves to the pinned proxy identity"
+        );
+        assertTrue(authority.code.length > 0, "kill authority is a contract proxy, not a terminal EOA role");
 
-        // (6) Kill via the resolved authorized route (DISCLOSED fork
-        // scenario: an impersonated authorized sender, not proof that
-        // production governance executed it) and forfeit.
-        fvm.prank(killer);
-        IGaugeVenue(gauge).set_killed(true);
-        assertTrue(IGaugeVenue(gauge).is_killed(), "authorized kill observed");
+        // Bind the intervening proxy roles from the proxy's OWN getters at
+        // the pin (the ruling's family-kill-authority observation: the
+        // factory role is never a terminal authority).
+        address governanceRole;
+        address emergencyRole;
+        if (isRoot) {
+            governanceRole = IRootKillProxyVenue(authority).ownership_admin();
+            emergencyRole = IRootKillProxyVenue(authority).emergency_admin();
+            assertEq(governanceRole, DAO, "root proxy ownership_admin is the pinned DAO");
+            assertEq(emergencyRole, EMERGENCY_DAO, "root proxy emergency_admin is the pinned Emergency Agent");
+        } else {
+            governanceRole = IProxyVenue(authority).dao();
+            emergencyRole = IProxyVenue(authority).emergency_dao();
+            assertEq(governanceRole, DAO, "vault proxy dao is the pinned DAO");
+            assertEq(emergencyRole, EMERGENCY_DAO, "vault proxy emergency_dao is the pinned Emergency Agent");
+        }
+        assertTrue(governanceRole != payer() && governanceRole != strangerAddr(), "governance role distinct from lanes");
+        assertTrue(emergencyRole != payer() && emergencyRole != strangerAddr(), "emergency role distinct from lanes");
+        assertTrue(authority != governanceRole && authority != emergencyRole, "proxy is not its own role holder");
+
+        // The tautological `kr.length >= 0` oracle is retired: every
+        // negative below must fail BEHAVIORALLY — the call reverts, the
+        // proxy route surfaces its exact access-denial bytes, and the live
+        // kill flag stays false after every attempt.
+        bytes memory wantDeny = isRoot
+            ? abi.encodeWithSignature("Error(string)", "Access denied")
+            : abi.encodeWithSignature("Error(string)", "Unauthorized");
+        _probeDirectKillRejected(payer(), gauge, "payer direct gauge kill");
+        _probeDirectKillRejected(strangerAddr(), gauge, "ordinary outsider direct gauge kill");
+        _probeProxyKillRejected(payer(), gauge, authority, isRoot, wantDeny, "payer proxy kill");
+        _probeProxyKillRejected(strangerAddr(), gauge, authority, isRoot, wantDeny, "ordinary outsider proxy kill");
+        assertFalse(IGaugeVenue(gauge).is_killed(), "still live after all unauthorized attempts");
+
+        // (6) Kill via the actual authorized proxy route by the resolved
+        // governance role holder (DISCLOSED fork scenario: an impersonated
+        // authorized sender, not proof production governance executed it).
+        fvm.prank(governanceRole);
+        if (isRoot) {
+            IRootKillProxyVenue(authority).set_killed(gauge, true);
+        } else {
+            IProxyVenue(authority).set_killed(gauge);
+        }
+        assertTrue(IGaugeVenue(gauge).is_killed(), "authorized kill observed through the real proxy route");
         _famForfeit(k, gauge);
+    }
+
+    /// @dev One behavioral direct-gauge kill negative: the call must revert
+    /// and the flag must stay false afterwards.
+    function _probeDirectKillRejected(address from, address gauge, string memory label) internal {
+        fvm.prank(from);
+        try IGaugeVenue(gauge).set_killed(true) {
+            assertTrue(false, string.concat(label, ": unauthorized direct gauge kill must revert"));
+        } catch (bytes memory) {
+            // reverted — the load-bearing check is the flag below
+        }
+        assertFalse(IGaugeVenue(gauge).is_killed(), string.concat(label, ": flag stays false"));
+    }
+
+    /// @dev One behavioral proxy-route kill negative: the call must revert
+    /// with the proxy's EXACT access-denial bytes and the flag must stay
+    /// false afterwards.
+    function _probeProxyKillRejected(
+        address from,
+        address gauge,
+        address authority,
+        bool isRoot,
+        bytes memory wantDeny,
+        string memory label
+    ) internal {
+        bytes memory callData = isRoot
+            ? abi.encodeCall(IRootKillProxyVenue.set_killed, (gauge, true))
+            : abi.encodeCall(IProxyVenue.set_killed, (gauge));
+        fvm.prank(from);
+        (bool ok, bytes memory ret) = authority.call(callData);
+        require(!ok, string.concat(label, ": unauthorized proxy kill must revert"));
+        assertEq(keccak256(ret), keccak256(wantDeny), string.concat(label, ": exact access-denial bytes"));
+        assertFalse(IGaugeVenue(gauge).is_killed(), string.concat(label, ": flag stays false"));
     }
 
     /// @dev Phase (6) body (stack relief): kill via the resolved authorized
