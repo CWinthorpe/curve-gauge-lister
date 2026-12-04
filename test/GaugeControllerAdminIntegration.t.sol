@@ -7,10 +7,14 @@ import {IERC20Minimal} from "../contracts/interfaces/IERC20Minimal.sol";
 import {MockERC20} from "../contracts/mocks/MockERC20.sol";
 import {MockPool} from "../contracts/mocks/MockPool.sol";
 import {MockGauge} from "../contracts/mocks/MockGauge.sol";
-import {MockCurveRegistry} from "../contracts/mocks/MockCurveRegistry.sol";
 import {MockFeeDistributor} from "../contracts/mocks/MockFeeDistributor.sol";
 import {MockIncentivePlatform} from "../contracts/mocks/MockIncentivePlatform.sol";
-import {AlwaysTrueTrustedValidator} from "./mocks/TrustedFactoryMocks.sol";
+import {
+    AlwaysTrueTrustedValidator,
+    FactoryClaimGauge,
+    RootAttestationGauge,
+    LegacyLpToken
+} from "./mocks/TrustedFactoryMocks.sol";
 import {GaugeControllerAdmin} from "../contracts/GaugeControllerAdmin.sol";
 import {RouterControllerMock, RouterDaoShim, RouterVm} from "./router/RouterMocks.sol";
 
@@ -39,7 +43,6 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
     GaugeControllerAdmin internal r;
     RouterDaoShim internal dao; // the literal D pinned in R and in L.owner
     MockERC20 internal token;
-    MockCurveRegistry internal registry;
     MockFeeDistributor internal fd;
     MockIncentivePlatform internal votium;
     MockIncentivePlatform internal voteMarket;
@@ -58,7 +61,6 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         stranger = actor("int-stranger");
 
         token = new MockERC20(18);
-        registry = new MockCurveRegistry();
         dao = new RouterDaoShim();
         c = new RouterControllerMock(address(dao), 2);
         r = new GaugeControllerAdmin(address(c), address(dao));
@@ -82,7 +84,6 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
             address(token),
             address(r), // controller_ = R
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(votium), address(voteMarket), 5000),
             address(validator)
         );
@@ -96,20 +97,19 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         vm.stopPrank();
     }
 
-    function _coins(address a, address b) internal pure returns (address[8] memory out) {
-        out[0] = a;
-        out[1] = b;
-    }
-
     function _pool(uint256 handlerId, uint256 gaugeIndex, int128 gaugeType)
         internal
         returns (address pool, address gauge)
     {
+        // HYBRID3: no MetaRegistry prerequisite; the fixture keeps the
+        // legacy call shape (handler/index/type args) so independently
+        // observed members stay distinguishable, but nothing registers here.
+        handlerId;
+        gaugeIndex;
+        gaugeType;
         address lp = address(new MockERC20(18));
         pool = address(new MockPool());
         gauge = address(new MockGauge(lp));
-        registry.setPool(pool, handlerId, lp, _coins(address(new MockERC20(18)), address(new MockERC20(18))), 2);
-        registry.setGauge(pool, handlerId, gaugeIndex, gauge, gaugeType);
     }
 
     function _grantLister(bool enabled) internal {
@@ -340,15 +340,19 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
             _countExactLogUnit(logs, address(r), rT, abi.encode(wantType, wantWeight)) == 1,
             string.concat(tag, " R GaugeAdded full payload")
         );
-        bytes32[] memory gT = new bytes32[](4);
-        gT[0] = keccak256("GaugeListed(address,address,address,int128,uint256,uint256,bool)");
+        bytes32[] memory gT = new bytes32[](3);
+        gT[0] = keccak256("GaugeListed(address,address,int128,uint256,uint256,uint256,uint256,bool)");
         gT[1] = bytes32(uint256(uint160(gauge)));
-        gT[2] = bytes32(uint256(uint160(pool)));
-        gT[3] = bytes32(uint256(uint160(payerAddr)));
+        gT[2] = bytes32(uint256(uint160(payerAddr)));
+        uint256 listedAt = block.timestamp;
+        uint256 expiry = daoExempt ? 0 : listedAt + 12 * WEEK;
         require(
-            _countExactLogUnit(logs, address(lister), gT, abi.encode(wantType, listingEpoch, fee, daoExempt)) == 1,
+            _countExactLogUnit(
+                logs, address(lister), gT, abi.encode(wantType, listedAt, listingEpoch, expiry, fee, daoExempt)
+            ) == 1,
             string.concat(tag, " L GaugeListed full payload")
         );
+        pool;
     }
 
     /// @dev routerfix5 (h)/I01: the ENTIRE admission record, field by field
@@ -363,12 +367,18 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         uint256 handlerId,
         string memory tag
     ) internal view {
-        require(rec.pool == pool, string.concat(tag, " pool"));
-        require(rec.lpToken == registry.get_lp_token(pool, handlerId), string.concat(tag, " lpToken"));
+        pool; // informational fixture shapes; no stored pool/LP/registry facts exist
+        handlerId;
         require(rec.payer == payerAddr, string.concat(tag, " payer"));
-        require(rec.admissionRegistry == address(registry), string.concat(tag, " admissionRegistry"));
         require(rec.gaugeType == wantType, string.concat(tag, " gaugeType"));
+        require(rec.listedAt == block.timestamp, string.concat(tag, " listedAt actual"));
         require(rec.listingEpoch == lister.epochStart(block.timestamp), string.concat(tag, " listingEpoch"));
+        if (wantStatus == CurveGaugeLister.Status.Active) {
+            require(rec.expiryAt == block.timestamp + 12 * WEEK, string.concat(tag, " expiryAt actual+12w"));
+            require(rec.expiryAt == rec.listedAt + lister.EXPIRY(), string.concat(tag, " expiry constant agrees"));
+        } else {
+            require(rec.expiryAt == 0, string.concat(tag, " DAO-free never expires"));
+        }
         require(rec.status == wantStatus, string.concat(tag, " status"));
         require(rec.epochsReleased == 0, string.concat(tag, " epochsReleased"));
         require(rec.deposited == fee, string.concat(tag, " deposited"));
@@ -445,7 +455,7 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         cc.expectCall(address(validator), abi.encodeWithSignature("validateGauge(address)", gaugeA), 1);
         rv.recordLogs();
         vm.prank(payer);
-        lister.listGauge(poolA, gaugeA, 0, 0);
+        lister.listGauge(gaugeA);
         RouterVm.Log[] memory logsA = rv.getRecordedLogs();
 
         // raw C received zero weight for the exact gauge and type
@@ -480,14 +490,14 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         cc.expectCall(address(validator), abi.encodeWithSignature("validateGauge(address)", gaugeB), 1);
         rv.recordLogs();
         vm.prank(address(dao));
-        lister.listGauge(poolB, gaugeB, 1, 1);
+        lister.listGauge(gaugeB);
         RouterVm.Log[] memory logsB = rv.getRecordedLogs();
         require(c.get_gauge_weight(gaugeB) == 0, "PAID_RAW_WEIGHT_ZERO owner-paid");
-        require(c.gauge_types(gaugeB) == 1, "PAID_RAW_WEIGHT_ZERO owner-paid type forwarded");
+        require(c.gauge_types(gaugeB) == 0, "PAID_RAW_WEIGHT_ZERO owner-paid fixed lister type 0");
         CurveGaugeLister.Listing memory recB = lister.getListing(gaugeB);
         require(recB.payer == address(dao), "owner is the payer here");
         _assertFullRecord(
-            recB, poolB, address(dao), int128(1), FEE, CurveGaugeLister.Status.Active, 1, "PAID_RAW_WEIGHT_ZERO recB"
+            recB, poolB, address(dao), int128(0), FEE, CurveGaugeLister.Status.Active, 1, "PAID_RAW_WEIGHT_ZERO recB"
         );
         _i01OwnerPaidDeltas(beforeB, _world(gaugeB, gaugeA, address(0)));
         require(logsB.length == 3, "PAID_RAW_WEIGHT_ZERO paid B committed log set");
@@ -496,7 +506,7 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
             gaugeB,
             poolB,
             address(dao),
-            int128(1),
+            int128(0),
             0,
             recB.listingEpoch,
             FEE,
@@ -550,7 +560,9 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         require(post.cAdds == pre.cAdds + 1 && post.cAttempts == pre.cAttempts + 1, "I01 owner-paid add delta");
         require(post.nGauges == pre.nGauges + 1, "I01 owner-paid count delta");
         require(post.listingA != pre.listingA, "I01 owner-paid record written");
-        require(post.regA && post.typeA == 1 && post.weightA == 0, "I01 owner-paid keyed zero membership");
+        require(
+            post.regA && post.typeA == 0 && post.weightA == 0, "I01 owner-paid keyed zero membership at fixed type 0"
+        );
         _assertMoneyUntouched(pre, post, "I01 owner-paid");
     }
 
@@ -582,26 +594,26 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         // D owner forwards a supplied NONZERO weight while paused.
         rv.recordLogs();
         vm.prank(address(dao));
-        lister.listGaugeNoEscrow(poolA, gaugeA, 0, 0, 4242);
+        lister.listGaugeNoEscrow(gaugeA, 4242);
         RouterVm.Log[] memory logsA = rv.getRecordedLogs();
         require(c.lastAddSender() == address(r), "DAO_FREE_SUPPLIED_WEIGHT sender R");
         require(c.get_gauge_weight(gaugeA) == 4242, "DAO_FREE_SUPPLIED_WEIGHT");
-        require(c.gauge_types(gaugeA) == 1, "type preserved");
+        require(c.gauge_types(gaugeA) == 0, "fixed lister type 0 on the free lane");
         require(lister.totalEscrow() == 0, "no escrow");
         require(token.balanceOf(payer) == payerBefore, "no fee");
         require(votium.depositCount() == 0 && voteMarket.depositCount() == 0, "no platform call");
         CurveGaugeLister.Listing memory recA = lister.getListing(gaugeA);
-        require(recA.pool == poolA, "record exists");
+        require(recA.listedAt == block.timestamp && recA.expiryAt == 0, "record exists");
         require(recA.status == CurveGaugeLister.Status.DaoExempt, "DaoExempt");
         _assertFullRecord(
-            recA, poolA, address(0), int128(1), 0, CurveGaugeLister.Status.DaoExempt, 0, "DAO_FREE_SUPPLIED_WEIGHT recA"
+            recA, poolA, address(0), int128(0), 0, CurveGaugeLister.Status.DaoExempt, 0, "DAO_FREE_SUPPLIED_WEIGHT recA"
         );
         require(logsA.length == 3, "DAO_FREE_SUPPLIED_WEIGHT A committed log set");
-        _assertAdmissionLogs(logsA, gaugeA, poolA, address(0), int128(1), 4242, recA.listingEpoch, 0, true, "I02 A");
+        _assertAdmissionLogs(logsA, gaugeA, poolA, address(0), int128(0), 4242, recA.listingEpoch, 0, true, "I02 A");
 
         // zero weight is equally valid on this lane
         vm.prank(address(dao));
-        lister.listGaugeNoEscrow(poolB, gaugeB, 0, 1, 0);
+        lister.listGaugeNoEscrow(gaugeB, 0);
         RouterVm.Log[] memory logsB = rv.getRecordedLogs();
         require(c.get_gauge_weight(gaugeB) == 0, "DAO_FREE_SUPPLIED_WEIGHT zero ok");
         require(c.gauge_types(gaugeB) == 0, "DAO_FREE_SUPPLIED_WEIGHT B type kept");
@@ -618,7 +630,7 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         World memory preC = _world(gaugeC, address(0), address(0));
         vm.prank(payer);
         vm.expectRevert(CurveGaugeLister.NotOwner.selector);
-        lister.listGaugeNoEscrow(poolC, gaugeC, 0, 2, 1);
+        lister.listGaugeNoEscrow(gaugeC, 1);
         require(!c.registered(gaugeC), "rejected lane no effect");
         _assertWorldEq(preC, _world(gaugeC, address(0), address(0)), "I02 rejected lane full rollback incl receipts");
 
@@ -628,7 +640,7 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         cc.expectCall(address(validator), abi.encodeWithSignature("validateGauge(address)", gaugeP), 1);
         _unpause();
         vm.prank(payer);
-        lister.listGauge(poolP, gaugeP, 0, 4);
+        lister.listGauge(gaugeP);
         require(c.get_gauge_weight(gaugeP) == 0, "I02 paid control admitted at raw zero");
     }
 
@@ -641,7 +653,9 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         require(post.escrow == pre.escrow && post.escrow == 0, "I02 no escrow");
         require(post.cAdds == pre.cAdds + 2 && post.cAttempts == pre.cAttempts + 2, "I02 add deltas exact");
         require(post.nGauges == pre.nGauges + 2, "I02 count delta exact");
-        require(post.regA && post.typeA == 1 && post.weightA == 4242, "I02 literal supplied weight kept");
+        require(
+            post.regA && post.typeA == 0 && post.weightA == 4242, "I02 literal supplied weight kept at fixed type 0"
+        );
         require(post.regB && post.typeB == 0 && post.weightB == 0, "I02 literal zero weight kept");
         require(post.listingA != pre.listingA && post.listingB != pre.listingB, "I02 records written");
         _assertMoneyUntouched(pre, post, "I02");
@@ -658,7 +672,7 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         _unpause();
         (address poolOk, address gaugeOk) = _pool(0, 0, 0);
         vm.prank(payer);
-        lister.listGauge(poolOk, gaugeOk, 0, 0);
+        lister.listGauge(gaugeOk);
         require(c.registered(gaugeOk), "granted control adds");
 
         _preGrantRollback();
@@ -678,8 +692,8 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         World memory pre = _world(gaugeA, gaugeB, address(0));
         require(!pre.adderLister, "I03 pre-grant baseline: L ungranted");
         require(
-            pre.pendingR == address(0) && !pre.retiredR && pre.lockWord == bytes32(uint256(1)),
-            "I03 router lifecycle baseline"
+            pre.pendingR == address(0) && !pre.retiredR && pre.lockWord == bytes32(0),
+            "I03 router lifecycle baseline (slot 2 unassigned post lock retirement)"
         );
         // Trace-frame inspection per WITNESSES:10: the fee transfer frame
         // DOES execute inside the rejected admission and then rolls back
@@ -717,7 +731,7 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         rv.recordLogs();
         (address poolPc, address gaugePc) = _pool(5, 0, 0);
         vm.prank(address(dao));
-        lister.listGaugeNoEscrow(poolPc, gaugePc, 0, 5, 7);
+        lister.listGaugeNoEscrow(gaugePc, 7);
         RouterVm.Log[] memory ctl = rv.getRecordedLogs();
         require(ctl.length == 3, "I03 committed control logged three");
         CurveGaugeLister.Listing memory recPc = lister.getListing(gaugePc);
@@ -744,7 +758,7 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         );
         rv.recordLogs();
         vm.prank(payer);
-        lister.listGauge(poolC, gaugeC, 0, 2);
+        lister.listGauge(gaugeC);
         (bytes32 recCHash, bytes memory ladderC) = _i03RevokedControl(rv.getRecordedLogs(), poolC, gaugeC);
         _grantLister(false);
         _i03RevokedNegatives(recCHash, ladderC, poolC, gaugeC);
@@ -811,9 +825,12 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         internal
         returns (bool, bytes memory)
     {
+        pool;
+        gaugeIndex;
+        handlerId;
         vm.prank(who);
-        (bool ok, bytes memory ret) = address(lister)
-            .call(abi.encodeWithSelector(CurveGaugeLister.listGauge.selector, pool, gauge, gaugeIndex, handlerId));
+        (bool ok, bytes memory ret) =
+            address(lister).call(abi.encodeWithSelector(CurveGaugeLister.listGauge.selector, gauge));
         return (ok, ret);
     }
 
@@ -821,13 +838,12 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         internal
         returns (bool, bytes memory)
     {
+        pool;
+        gaugeIndex;
+        handlerId;
         vm.prank(address(dao));
-        (bool ok, bytes memory ret) = address(lister)
-            .call(
-                abi.encodeWithSelector(
-                    CurveGaugeLister.listGaugeNoEscrow.selector, pool, gauge, gaugeIndex, handlerId, weight
-                )
-            );
+        (bool ok, bytes memory ret) =
+            address(lister).call(abi.encodeWithSelector(CurveGaugeLister.listGaugeNoEscrow.selector, gauge, weight));
         return (ok, ret);
     }
 
@@ -845,7 +861,7 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         (address poolOk, address gaugeOk) = _pool(0, 0, 0);
         rv.recordLogs();
         vm.prank(payer);
-        lister.listGauge(poolOk, gaugeOk, 0, 0);
+        lister.listGauge(gaugeOk);
         RouterVm.Log[] memory logsOk = rv.getRecordedLogs();
         require(c.gauge_types(gaugeOk) == 0, "positive control");
         require(logsOk.length == 3, "I04 positive committed log set");
@@ -1008,7 +1024,9 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         assertTrue(lister.paused(), "DAO_ROUTE_NO_LISTER_DEPENDENCY positive starts paused");
         assertFalse(r.isAdder(address(lister)), "DAO_ROUTE_NO_LISTER_DEPENDENCY positive starts revoked");
 
-        // structurally unacceptable to L: pool absent from the registry
+        // structurally unacceptable to L through its OWN admission policy
+        // (the MetaRegistry prerequisite is retired; this is no longer a
+        // registry-absence claim — see the contrasts below).
         address badPool = address(new MockPool());
         address badGauge = address(new MockGauge(address(new MockERC20(18))));
 
@@ -1055,9 +1073,12 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
     /// @dev CONF-04 restriction contrasts on I05's own composition:
     /// (a) paid lane while paused → ListingsPaused; (b) unpaused but still
     /// revoked paid lane → R's real NotAdder(L); (c) DAO-free from non-owner
-    /// → NotOwner; (d) structurally unacceptable candidate → PoolNotRegistered
-    /// (gauge absent from C, so occupancy is not the cause); (e) the
-    /// already-occupied-membership contrast on D's independently added gauge.
+    /// → NotOwner; (d1) an EOA candidate → L's structural NoCode gate, while
+    /// D's independent raw route ADDS the same address (R adds exact
+    /// arguments and C models the raw admin — L's structural policy is not
+    /// the router's); (d2) a killed-flag candidate → L's GaugeKilledAtAdmission
+    /// gate while D's route adds it anyway; (e) the already-occupied-
+    /// membership contrast on D's independently added gauge.
     function _i05Contrasts(address badPool, address badGauge) internal {
         _i05PausedGate();
         _i05RevokedLaneAndOwnerGate();
@@ -1087,22 +1108,38 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
     }
 
     function _i05StructuralGates(address badPool, address badGauge) internal {
-        // (d1) pool the registry has never seen: the provenance read itself
-        // reverts (UnknownPool from the configured registry) — L's structural
-        // gate, exact cause, not a pause/auth artifact.
-        address freeGauge = address(new MockGauge(address(new MockERC20(18))));
-        (bool p4, bytes memory pr4) = _lane(payer, badPool, freeGauge, 9, 9);
-        require(!p4, "L accepted structurally unacceptable candidate");
-        require(_isErr(pr4, MockCurveRegistry.UnknownPool.selector, ""), "L registry provenance gate");
+        // (d1) EOA candidate: L's own structural code gate rejects with the
+        // exact NoCode(eoa) — not a pause/auth artifact — while D's
+        // independent raw route adds the SAME address through R→C. The
+        // lister's admission policy is not the router's (H3-A04).
+        address eoaCand = actor("eoa-candidate");
+        (bool p4, bytes memory pr4) = _lane(payer, badPool, eoaCand, 9, 9);
+        require(!p4, "L accepted a code-less candidate");
+        require(_isErr(pr4, CurveGaugeLister.NoCode.selector, abi.encode(eoaCand)), "L structural code gate");
+        require(!c.registered(eoaCand), "rejected EOA never registered");
+        (bool d1, bytes memory dr1) = _callDao(
+            address(r), abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, eoaCand, int128(1), uint256(55))
+        );
+        require(d1 && c.registered(eoaCand) && c.gauge_types(eoaCand) == 1, "D route bypasses L structural policy");
+        dr1;
 
-        // (d2) pool registered but explicitly not approved: L's own
-        // PoolNotRegistered fires.
+        // (d2) killed candidate: L's liveness gate fires with its exact
+        // error; D's route adds a killed gauge too (liveness is L's policy).
         (address poolD2, address gaugeD2) = _pool(3, 0, 0);
-        registry.setRegistered(poolD2, 3, false);
+        MockGauge(gaugeD2).setKilled(true);
         (bool p5, bytes memory pr5) = _lane(payer, poolD2, gaugeD2, 0, 3);
-        require(!p5, "L accepted an unapproved pool");
-        require(_isErr(pr5, CurveGaugeLister.PoolNotRegistered.selector, ""), "L approval gate kept");
+        require(!p5, "L accepted a killed gauge");
+        require(_isErr(pr5, CurveGaugeLister.GaugeKilledAtAdmission.selector, ""), "L liveness gate kept");
+        (bool d2, bytes memory dr2) = _callDao(
+            address(r), abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, gaugeD2, int128(2), uint256(66))
+        );
+        require(d2 && c.registered(gaugeD2) && c.gauge_types(gaugeD2) == 2, "D route adds the killed gauge too");
+        dr2;
 
+        _i05OccupancyContrast(badPool, badGauge);
+    }
+
+    function _i05OccupancyContrast(address badPool, address badGauge) internal {
         (bool l1, bytes memory lr1) = _lane(payer, badPool, badGauge, 0, 0);
         require(!l1, "paid lane accepted an already-registered gauge");
         require(_isErr(lr1, CurveGaugeLister.ControllerRegistryOccupied.selector, abi.encode(badGauge)), "L gate kept");
@@ -1126,13 +1163,12 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
         uint256 handlerId,
         uint256 weight
     ) internal returns (bool, bytes memory) {
+        pool;
+        gaugeIndex;
+        handlerId;
         vm.prank(who);
-        (bool ok, bytes memory ret) = address(lister)
-            .call(
-                abi.encodeWithSelector(
-                    CurveGaugeLister.listGaugeNoEscrow.selector, pool, gauge, gaugeIndex, handlerId, weight
-                )
-            );
+        (bool ok, bytes memory ret) =
+            address(lister).call(abi.encodeWithSelector(CurveGaugeLister.listGaugeNoEscrow.selector, gauge, weight));
         return (ok, ret);
     }
 
@@ -1147,10 +1183,16 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
 
         (address poolA, address gaugeA) = _pool(0, 0, 0); // settles
         vm.prank(payer);
-        lister.listGauge(poolA, gaugeA, 0, 0);
+        lister.listGauge(gaugeA);
         (address poolB, address gaugeB) = _pool(1, 0, 0); // legitimately killed
         vm.prank(payer);
-        lister.listGauge(poolB, gaugeB, 0, 1);
+        lister.listGauge(gaugeB);
+        // HYBRID3 §8.3: the third member exists to settle through the
+        // EXPIRY trigger after revocation+handback — settlement (release,
+        // kill and expiry) must all remain router-independent.
+        (address poolC2, address gaugeC2) = _pool(2, 0, 0); // times out unsettled
+        vm.prank(payer);
+        lister.listGauge(gaugeC2);
 
         // revoke + handback to D: R retires, C admin returns to D
         _grantLister(false);
@@ -1182,14 +1224,210 @@ contract GaugeControllerAdminIntegrationTest is TestBase {
             token.balanceOf(address(votium)) + token.balanceOf(address(voteMarket)) == 2 * QUARTER,
             "platforms funded exactly"
         );
+        // Expiry arm: the untouched third record crosses its twelve-week
+        // deadline (still Active, gauge LIVE, venues alive) and forfeits its
+        // WHOLE fee to the FD through the deadline branch — with the R/C
+        // frames frozen: settlement never depends on the retired router.
+        vm.warp(T0 + 12 * WEEK);
+        (uint256 releasedC, uint256 confiscatedC) = lister.checkpoint(gaugeC2);
+        require(releasedC == 0 && confiscatedC == FEE, "expiry forfeits the full remainder");
+        require(uint8(lister.getListing(gaugeC2).status) == uint8(CurveGaugeLister.Status.Expired), "expiry terminal");
         c.setTypesMode(0);
         require(lister.totalEscrow() == 2 * QUARTER, "remaining escrow kept");
         require(
             c.addAttempts() == cAddsBefore && c.markCalls() == marksBefore,
             "SETTLEMENT_NO_ROUTER_DEPENDENCY no controller calls"
         );
-        require(c.n_gauges() == 2 && c.get_gauge_weight(gaugeA) == 0, "no membership/refund caused");
+        require(c.n_gauges() == 3 && c.get_gauge_weight(gaugeA) == 0, "no membership/refund caused");
         require(r.retired(), "SETTLEMENT_NO_ROUTER_DEPENDENCY still retired");
-        require(rv.load(address(r), bytes32(uint256(2))) == bytes32(uint256(1)), "router lock idle");
+        require(
+            rv.load(address(r), bytes32(uint256(2))) == bytes32(0), "router slot 2 unassigned after lock retirement"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // HYBRID3 birth (spec §8.4) — I07
+    // ------------------------------------------------------------------
+
+    /// @notice H3-A04 composed witness: every supported family shape and the
+    /// DAO-free lane arrive at canonical type 0 with paid raw weight zero
+    /// and DAO-supplied weight exactly; a controller WITHOUT a valid type 0
+    /// is refused with the core error before any effect; unequal independent
+    /// type weights (and a non-member type-0 weight read) never influence
+    /// the lister's selection; an externally occupied gauge is refused with
+    /// complete noninterference; a failed controller call reverts the whole
+    /// admission; and D retains full nonzero-type/weight administration
+    /// through the router.
+    function test_H3_TypeZeroPolicyAndControllerNoninterference() public {
+        _compose();
+        _grantLister(true);
+        _unpause();
+
+        // Unequal independent type weights BEFORE any admission: they must
+        // not sway the lister's fixed selection, and the type-0 weight is
+        // readable even while the candidate is not a member (§3.4).
+        (bool tw0ok,) = _callDao(
+            address(r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector,
+                abi.encodeWithSignature("change_type_weight(int128,uint256)", int128(0), uint256(101))
+            )
+        );
+        require(tw0ok, "tw0 set");
+        (bool tw1ok,) = _callDao(
+            address(r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector,
+                abi.encodeWithSignature("change_type_weight(int128,uint256)", int128(1), uint256(202))
+            )
+        );
+        require(tw1ok, "tw1 set");
+        require(c.type_weight(0) == 101 && c.type_weight(1) == 202, "independent type weights unequal");
+
+        // Family shapes 1..4 all land at type 0, raw weight 0.
+        address f1 = address(new FactoryClaimGauge(address(new MockERC20(18)), address(0xBEEF)));
+        address legacyPool = address(new MockPool());
+        address legacyLp = address(new LegacyLpToken(legacyPool));
+        address f2 = address(new FactoryClaimGauge(legacyLp, address(0xBEEF)));
+        address vault = address(new MockPool());
+        address f3 = address(new FactoryClaimGauge(vault, address(0xBEEF)));
+        address f4 = address(new RootAttestationGauge(address(0xBEEF)));
+        address[4] memory fams = [f1, f2, f3, f4];
+        for (uint256 i = 0; i < fams.length; ++i) {
+            uint256 wBefore = c.type_weight(0); // read the type-0 weight pre-membership
+            require(wBefore == 101, "type-0 weight readable for non-members");
+            vm.prank(payer);
+            lister.listGauge(fams[i]);
+            require(c.gauge_types(fams[i]) == 0, "family shape fixed lister type 0");
+            require(c.get_gauge_weight(fams[i]) == 0, "paid raw weight zero");
+            CurveGaugeLister.Listing memory rec = lister.getListing(fams[i]);
+            require(rec.gaugeType == 0 && rec.status == CurveGaugeLister.Status.Active, "record type 0");
+            require(c.type_weight(0) == 101 && c.type_weight(1) == 202, "admission never touches type weights");
+        }
+        require(lister.totalEscrow() == 4 * FEE, "four paid fees");
+
+        // DAO-free lane: type 0, supplied weight exactly, while the paid
+        // lane's zero stays the paid law.
+        (address pD, address gD) = _pool(9, 0, 0);
+        pD;
+        vm.prank(address(dao));
+        lister.listGaugeNoEscrow(gD, 999);
+        require(c.gauge_types(gD) == 0, "DAO-free fixed type 0");
+        require(c.get_gauge_weight(gD) == 999, "DAO-free supplied weight exactly");
+        CurveGaugeLister.Listing memory recD = lister.getListing(gD);
+        require(recD.status == CurveGaugeLister.Status.DaoExempt && recD.expiryAt == 0, "DAO-free never expires");
+        require(lister.totalEscrow() == 4 * FEE, "DAO-free stamps no liability");
+
+        // External occupied gauge: full noninterference on refusal.
+        (, address occupied) = _pool(8, 0, 0);
+        vm.prank(address(dao));
+        r.add_gauge(occupied, int128(1), uint256(500)); // D's independent nonzero type
+        require(
+            c.gauge_types(occupied) == 1 && c.get_gauge_weight(occupied) == 500, "independent member keeps ITS type"
+        );
+        uint256 escrowBefore = lister.totalEscrow();
+        uint256 payerBefore = token.balanceOf(payer);
+        uint256 addsBefore = c.addAttempts();
+        (bool o1, bytes memory o1r) = _lane(payer, address(0), occupied, 0, 0);
+        require(!o1, "occupied gauge admitted");
+        require(
+            _isErr(o1r, CurveGaugeLister.ControllerRegistryOccupied.selector, abi.encode(occupied)),
+            "occupancy error exact"
+        );
+        require(
+            c.gauge_types(occupied) == 1 && c.get_gauge_weight(occupied) == 500, "occupancy refusal changed nothing"
+        );
+        require(lister.totalEscrow() == escrowBefore && token.balanceOf(payer) == payerBefore, "no fee/liability");
+        require(c.addAttempts() == addsBefore, "no second add");
+
+        // Failed controller call: whole-admission noninterference.
+        c.setAddMode(1);
+        (, address poisonGauge) = _pool(7, 0, 0);
+        uint256 adds2 = c.addAttempts();
+        (bool p1, bytes memory p1r) = _lane(payer, address(0), poisonGauge, 0, 7);
+        c.setAddMode(0);
+        require(!p1, "failing add admitted");
+        require(_isErr(p1r, RouterControllerMock.MockRejected.selector, ""), "raw C failure bubbles through R");
+        require(uint8(lister.getListing(poisonGauge).status) == 0, "no record behind the failure");
+        require(lister.totalEscrow() == escrowBefore, "no liability behind the failure");
+        require(token.balanceOf(payer) == payerBefore, "no fee behind the failure");
+        require(c.addAttempts() == adds2 && !c.registered(poisonGauge), "attempted, whole-tx reverted, unregistered");
+
+        // D retains nonzero-type administration after every lister admission.
+        (, address dType) = _pool(6, 0, 0);
+        vm.prank(address(dao));
+        r.add_gauge(dType, int128(1), uint256(7));
+        require(c.gauge_types(dType) == 1, "D retains nonzero-type add");
+        (bool wok,) = _callDao(
+            address(r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector,
+                abi.encodeWithSignature("change_type_weight(int128,uint256)", int128(1), uint256(203))
+            )
+        );
+        require(wok && c.type_weight(1) == 203, "D retains type-weight administration (literal readback)");
+        require(c.type_weight(0) == 101, "type-0 weight untouched by the type-1 change");
+
+        // Controller WITHOUT a valid type 0: the core gate fires with the
+        // core error before any fee, record, liability or add effect.
+        _h3TypeCountAbsence();
+    }
+
+    struct TZA {
+        RouterControllerMock c0;
+        GaugeControllerAdmin r0;
+        RouterDaoShim dao0;
+        CurveGaugeLister l0;
+        MockFeeDistributor fd0;
+        MockIncentivePlatform v0;
+        MockIncentivePlatform m0;
+    }
+
+    function _h3TypeCountAbsence() internal {
+        TZA memory x;
+        x.dao0 = new RouterDaoShim();
+        x.c0 = new RouterControllerMock(address(x.dao0), int128(0)); // no valid type 0 exists
+        x.r0 = new GaugeControllerAdmin(address(x.c0), address(x.dao0));
+        x.dao0.setRouter(x.r0);
+        vm.startPrank(address(x.dao0));
+        x.c0.commit_transfer_ownership(address(x.r0));
+        x.c0.apply_transfer_ownership();
+        vm.stopPrank();
+        x.fd0 = new MockFeeDistributor(address(token), actor("tza-fdAdmin"), block.timestamp);
+        x.v0 = new MockIncentivePlatform(address(token));
+        x.m0 = new MockIncentivePlatform(address(token));
+        vm.chainId(1);
+        x.l0 = new CurveGaugeLister(
+            address(dao),
+            address(token),
+            address(x.r0),
+            address(x.fd0),
+            CurveGaugeLister.PlatformConfig(address(x.v0), address(x.m0), 5000),
+            address(new AlwaysTrueTrustedValidator())
+        );
+        // RouterControllerMock gates adds on C-admin (R); no setLister role.
+        x.v0.setLister(address(x.l0));
+        x.m0.setLister(address(x.l0));
+        vm.prank(address(dao));
+        x.l0.setPaused(false);
+        vm.prank(address(x.dao0));
+        x.r0.grant(address(x.l0), true);
+        token.mint(payer, FEE);
+        vm.startPrank(payer);
+        token.approve(address(x.l0), FEE);
+        vm.stopPrank();
+        (address poolT, address gaugeT) = _pool(5, 0, 0);
+        poolT;
+        uint256 balBefore = token.balanceOf(payer);
+        vm.prank(payer);
+        (bool tok, bytes memory tret) =
+            address(x.l0).call(abi.encodeWithSelector(CurveGaugeLister.listGauge.selector, gaugeT));
+        require(
+            !tok && _isErr(tret, CurveGaugeLister.BadGaugeType.selector, ""), "type-count absence: core BadGaugeType"
+        );
+        require(uint8(x.l0.getListing(gaugeT).status) == 0, "type-count absence: no record");
+        require(x.l0.totalEscrow() == 0, "type-count absence: no liability");
+        require(token.balanceOf(payer) == balBefore, "type-count absence: no fee");
+        require(x.c0.addAttempts() == 0, "type-count absence: no add attempt");
     }
 }

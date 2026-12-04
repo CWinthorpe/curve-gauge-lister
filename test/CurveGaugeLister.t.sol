@@ -7,11 +7,16 @@ import {IERC20Minimal} from "../contracts/interfaces/IERC20Minimal.sol";
 import {MockERC20} from "../contracts/mocks/MockERC20.sol";
 import {MockPool} from "../contracts/mocks/MockPool.sol";
 import {MockGauge} from "../contracts/mocks/MockGauge.sol";
-import {MockCurveRegistry} from "../contracts/mocks/MockCurveRegistry.sol";
 import {MockListingController} from "../contracts/mocks/MockListingController.sol";
 import {MockFeeDistributor} from "../contracts/mocks/MockFeeDistributor.sol";
 import {MockIncentivePlatform} from "../contracts/mocks/MockIncentivePlatform.sol";
-import {AlwaysTrueTrustedValidator} from "./mocks/TrustedFactoryMocks.sol";
+import {
+    AlwaysTrueTrustedValidator,
+    ConfigurableTrustedValidator,
+    GaugeValidationModuleModel,
+    TrustedFactoryModel,
+    FactoryClaimGauge
+} from "./mocks/TrustedFactoryMocks.sol";
 
 /// @dev Test-only faulty deployment (plan §9): add_gauge does nothing so the
 /// product's membership postcondition must reject a lying integration instead
@@ -105,8 +110,6 @@ contract CurveGaugeListerTest is TestBase {
 
     MockERC20 internal token;
     MockERC20 internal otherToken;
-    MockCurveRegistry internal registry;
-    MockCurveRegistry internal registry2;
     MockListingController internal controller;
     MockFeeDistributor internal fd;
     MockIncentivePlatform internal votium;
@@ -128,8 +131,6 @@ contract CurveGaugeListerTest is TestBase {
 
         token = new MockERC20(18);
         otherToken = new MockERC20(18);
-        registry = new MockCurveRegistry();
-        registry2 = new MockCurveRegistry();
         controller = new MockListingController(controllerDao, int128(2));
         vm.warp(T0);
         fd = new MockFeeDistributor(address(token), fdAdmin, T0);
@@ -144,7 +145,6 @@ contract CurveGaugeListerTest is TestBase {
             address(token),
             address(controller),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(votium), address(voteMarket), 5000),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -171,43 +171,30 @@ contract CurveGaugeListerTest is TestBase {
     // fixtures
     // ---------------------------------------------------------------
 
-    function _coins(address a, address b) internal pure returns (address[8] memory c) {
-        c[0] = a;
-        c[1] = b;
-    }
-
     function deployAuthenticatedPool(uint256 handlerId, uint256 gaugeIndex)
         internal
         returns (address pool, address gauge, address lp)
     {
-        return deployAuthenticatedPoolWith(
-            handlerId, gaugeIndex, address(new MockERC20(18)), address(new MockERC20(18)), 2, 0
-        );
-    }
-
-    function deployAuthenticatedPoolWith(
-        uint256 handlerId,
-        uint256 gaugeIndex,
-        address coin0,
-        address coin1,
-        uint256 nCoins,
-        int128 gaugeType
-    ) internal returns (address pool, address gauge, address lp) {
+        // HYBRID3: no MetaRegistry prerequisite. The factory-authenticated
+        // trust shapes are witnessed by the trusted-factory and family
+        // suites; this suite's candidates are plain live code-bearing gauges.
+        handlerId;
+        gaugeIndex;
         lp = address(new MockERC20(18));
         pool = address(new MockPool());
         gauge = address(new MockGauge(lp));
-        registry.setPool(pool, handlerId, lp, _coins(coin0, coin1), nCoins);
-        registry.setGauge(pool, handlerId, gaugeIndex, gauge, gaugeType);
     }
 
-    function listPaid(address pool, address gauge, uint256 gaugeIndex, uint256 handlerId) internal {
+    function listPaid(address pool, address gauge) internal {
+        pool; // informational fixture marker; the core input is the gauge
         vm.prank(payer);
-        lister.listGauge(pool, gauge, gaugeIndex, handlerId);
+        lister.listGauge(gauge);
     }
 
-    function listDao(address pool, address gauge, uint256 gaugeIndex, uint256 handlerId, uint256 weight) internal {
+    function listDao(address pool, address gauge, uint256 weight) internal {
+        pool; // informational fixture marker; the core input is the gauge
         vm.prank(daoOwner);
-        lister.listGaugeNoEscrow(pool, gauge, gaugeIndex, handlerId, weight);
+        lister.listGaugeNoEscrow(gauge, weight);
     }
 
     /// @dev Kill the gauge for settlement via its admin-side flag (A2): flip
@@ -224,9 +211,9 @@ contract CurveGaugeListerTest is TestBase {
         (address pool, address gauge, address lp) = deployAuthenticatedPool(0, 0);
         uint256 payerBefore = token.balanceOf(payer);
 
-        vm.expectEmit(true, true, true, true);
-        emit GaugeListed(gauge, pool, payer, int128(0), T0, FEE, false);
-        listPaid(pool, gauge, 0, 0);
+        vm.expectEmit(true, true, false, true);
+        emit GaugeListed(gauge, payer, int128(0), T0, T0, T0 + 12 * WEEK, FEE, false);
+        listPaid(pool, gauge);
 
         assertEq(token.balanceOf(payer), payerBefore - FEE, "unrelated caller loses FEE");
         assertEq(token.balanceOf(address(lister)), FEE, "lister gained FEE");
@@ -237,12 +224,13 @@ contract CurveGaugeListerTest is TestBase {
 
         CurveGaugeLister.Listing memory rec = lister.getListing(gauge);
         assertEq(uint8(rec.status), uint8(CurveGaugeLister.Status.Active), "Active");
-        assertEq(rec.pool, pool, "pool");
-        assertEq(rec.lpToken, lp, "lpToken");
         assertEq(rec.payer, payer, "payer");
-        assertEq(rec.admissionRegistry, address(registry), "admissionRegistry");
-        assertEq(rec.gaugeType, int128(0), "gaugeType");
+        assertEq(rec.gaugeType, int128(0), "fixed lister type 0");
+        assertEq(rec.gaugeType, lister.LISTING_GAUGE_TYPE(), "displayed type equals the constant");
+        assertEq(rec.listedAt, T0, "listedAt is the actual admission timestamp");
         assertEq(rec.listingEpoch, T0, "listingEpoch floored timestamp");
+        assertEq(rec.expiryAt, T0 + 7_257_600, "expiryAt is actual+12 weeks");
+        assertEq(lister.EXPIRY(), 7_257_600, "EXPIRY constant");
         assertEq(uint256(rec.epochsReleased), 0, "epochsReleased");
         assertEq(rec.deposited, FEE, "deposited");
         assertEq(rec.remaining, FEE, "remaining");
@@ -270,7 +258,7 @@ contract CurveGaugeListerTest is TestBase {
         // zero; membership is the derived type; the exact fee was received.
         (address pool, address gauge,) = deployAuthenticatedPool(0, 0);
         uint256 payerBefore = token.balanceOf(payer);
-        listPaid(pool, gauge, 0, 0);
+        listPaid(pool, gauge);
         assertEq(lister.INITIAL_WEIGHT(), 0, "paid initial weight constant is zero");
         assertEq(controller.get_gauge_weight(gauge), 0, "actual add argument was zero");
         assertEq(controller.gauge_types(gauge), int128(0), "immediate derived-type membership");
@@ -293,7 +281,6 @@ contract CurveGaugeListerTest is TestBase {
             address(token),
             address(badReader),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(bVotium), address(bVoteMarket), 5000),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -307,7 +294,7 @@ contract CurveGaugeListerTest is TestBase {
         (address poolB, address gaugeB,) = deployAuthenticatedPool(5, 0);
         vm.startPrank(payer);
         token.approve(address(noWeightLister), FEE);
-        noWeightLister.listGauge(poolB, gaugeB, 0, 5);
+        noWeightLister.listGauge(gaugeB);
         vm.stopPrank();
         assertEq(
             uint8(noWeightLister.getListing(gaugeB).status),
@@ -331,7 +318,6 @@ contract CurveGaugeListerTest is TestBase {
             address(token),
             address(noOp),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(cVotium), address(cVoteMarket), 5000),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -347,7 +333,7 @@ contract CurveGaugeListerTest is TestBase {
         vm.startPrank(payer);
         token.approve(address(noOpLister), FEE);
         vm.expectRevert(MockListingController.GaugeNotAdded.selector);
-        noOpLister.listGauge(poolC, gaugeC, 0, 6);
+        noOpLister.listGauge(gaugeC);
         vm.stopPrank();
         assertEq(
             uint8(noOpLister.getListing(gaugeC).status),
@@ -368,7 +354,6 @@ contract CurveGaugeListerTest is TestBase {
             address(token),
             address(wrongType),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(dVotium), address(dVoteMarket), 5000),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -384,7 +369,7 @@ contract CurveGaugeListerTest is TestBase {
         vm.startPrank(payer);
         token.approve(address(wrongTypeLister), FEE);
         vm.expectRevert(CurveGaugeLister.MembershipFailed.selector);
-        wrongTypeLister.listGauge(poolD, gaugeD, 0, 7);
+        wrongTypeLister.listGauge(gaugeD);
         vm.stopPrank();
         assertEq(
             uint8(wrongTypeLister.getListing(gaugeD).status),
@@ -415,7 +400,7 @@ contract CurveGaugeListerTest is TestBase {
         vm.startPrank(poorPayerActor);
         token.approve(address(lister), FEE);
         vm.expectRevert();
-        lister.listGauge(negPoolA, negGaugeA, 0, 1);
+        lister.listGauge(negGaugeA);
         vm.stopPrank();
         assertNoRecord(negGaugeA);
         assertEq(token.balanceOf(address(lister)), 0, "no fee from unfunded payer");
@@ -427,7 +412,7 @@ contract CurveGaugeListerTest is TestBase {
         token.mint(unapprovedPayerActor, FEE);
         vm.prank(unapprovedPayerActor);
         vm.expectRevert();
-        lister.listGauge(negPoolB, negGaugeB, 0, 2);
+        lister.listGauge(negGaugeB);
         assertNoRecord(negGaugeB);
         assertEq(token.balanceOf(address(lister)), 0, "no fee from unapproved payer");
     }
@@ -440,7 +425,7 @@ contract CurveGaugeListerTest is TestBase {
         controller.setAddRevert(true);
         vm.prank(payer);
         vm.expectRevert();
-        lister.listGauge(poolC, gaugeC, 0, 3);
+        lister.listGauge(gaugeC);
         controller.setAddRevert(false);
         assertNoRecord(gaugeC);
         assertEq(token.balanceOf(payer), payerBefore, "fee rolled back");
@@ -456,7 +441,7 @@ contract CurveGaugeListerTest is TestBase {
         // or an otherwise-invalid registration.
         token.mint(poorPayerActor, FEE);
         vm.prank(poorPayerActor);
-        lister.listGauge(negPoolA, negGaugeA, 0, 1);
+        lister.listGauge(negGaugeA);
         assertEq(
             uint8(lister.getListing(negGaugeA).status),
             uint8(CurveGaugeLister.Status.Active),
@@ -465,7 +450,7 @@ contract CurveGaugeListerTest is TestBase {
         assertEq(lister.getListing(negGaugeA).deposited, FEE, "control (a) deposited FEE");
         vm.startPrank(unapprovedPayerActor);
         token.approve(address(lister), FEE);
-        lister.listGauge(negPoolB, negGaugeB, 0, 2);
+        lister.listGauge(negGaugeB);
         vm.stopPrank();
         assertEq(
             uint8(lister.getListing(negGaugeB).status),
@@ -485,252 +470,309 @@ contract CurveGaugeListerTest is TestBase {
         assertEq(rec.payer, address(0), "payer zero");
     }
 
-    function test_AdmissionRejectsUnknownPoolAndSpoofGauge() public {
-        // (a) registry says not registered.
-        (address poolA, address gaugeA,) = deployAuthenticatedPool(0, 0);
-        registry.setRegistered(poolA, 0, false);
-        listPaidExpectRevert(poolA, gaugeA, 0, 0);
-        assertNoRecord(gaugeA);
-
-        // (b) registry reads revert entirely.
-        (address poolB, address gaugeB,) = deployAuthenticatedPool(1, 0);
-        registry.setReadsRevert(true);
-        listPaidExpectRevert(poolB, gaugeB, 0, 1);
-        registry.setReadsRevert(false);
-        assertNoRecord(gaugeB);
-
-        // (c) fake gauge copying the genuine LP-token return without registry
-        // gauge provenance.
-        (address poolC, address gaugeC, address lpC) = deployAuthenticatedPool(2, 0);
-        address spoof = address(new MockGauge(lpC));
-        listPaidExpectRevert(poolC, spoof, 0, 2);
-        assertNoRecord(spoof);
-        // the authentic one still works
-        listPaid(poolC, gaugeC, 0, 2);
-
-        // (d) mismatched handler: pool authenticated under handler 3 only.
-        (address poolD, address gaugeD,) = deployAuthenticatedPool(3, 0);
-        listPaidExpectRevert(poolD, gaugeD, 0, 4);
-        assertNoRecord(gaugeD);
-
-        // (e) unknown gauge index.
-        (address poolE, address gaugeE,) = deployAuthenticatedPool(5, 0);
-        listPaidExpectRevert(poolE, gaugeE, 7, 5);
-        assertNoRecord(gaugeE);
-    }
-
-    function listPaidExpectRevert(address pool, address gauge, uint256 gaugeIndex, uint256 handlerId) internal {
+    function listPaidExpectRevert(address gauge) internal {
         vm.prank(payer);
         vm.expectRevert();
-        lister.listGauge(pool, gauge, gaugeIndex, handlerId);
+        lister.listGauge(gauge);
     }
 
-    function test_AdmissionRejectsInvalidAddressesLpAndKilledGauge() public {
-        (address pool, address gauge, address lp) = deployAuthenticatedPool(0, 0);
+    /// @notice H3 §8.3 rewrite of the old unknown-pool/spoof identity: the
+    /// reciprocal factory proof is the authentication. A spoof gauge COPYING
+    /// the legitimate factory/LP getters (it names the honest factory and a
+    /// real LP address) still fails, because the factory's reverse lookup
+    /// does not associate that LP with the spoof; the honest candidate
+    /// succeeds on the same world. Unknown-pool/handler errors are retired
+    /// with the registry prerequisite — nothing here is a registry claim.
+    function test_H3_FactoryAuthenticationRejectsSpoofGauge() public {
+        ConfigurableTrustedValidator v = new ConfigurableTrustedValidator();
+        TrustedFactoryModel f = new TrustedFactoryModel();
+        GaugeValidationModuleModel m = new GaugeValidationModuleModel();
+        v.setPolicy(address(f), address(m), 1);
 
-        listPaidExpectRevert(address(0), gauge, 0, 0);
-        listPaidExpectRevert(pool, address(0), 0, 0);
-        // EOA pool and EOA gauge.
-        listPaidExpectRevert(actor("eoaPool"), gauge, 0, 0);
-        listPaidExpectRevert(pool, actor("eoaGauge"), 0, 0);
-
-        // LP token zero.
-        (address pZ, address gZ) = (address(new MockPool()), address(new MockGauge(actor("someLp"))));
-        registry.setPool(pZ, 1, address(0), _coins(address(new MockERC20(18)), address(new MockERC20(18))), 2);
-        registry.setGauge(pZ, 1, 0, gZ, 0);
-        listPaidExpectRevert(pZ, gZ, 0, 1);
-
-        // LP token is an EOA.
-        (address pE, address gE) = (address(new MockPool()), address(new MockGauge(actor("eoaLp"))));
-        registry.setPool(pE, 2, actor("eoaLp2"), _coins(address(new MockERC20(18)), address(new MockERC20(18))), 2);
-        registry.setGauge(pE, 2, 0, gE, 0);
-        listPaidExpectRevert(pE, gE, 0, 2);
-
-        // LP mismatch: registry LP differs from gauge's lp_token.
-        (address pM, address gM) = (address(new MockPool()), address(new MockGauge(lp)));
-        registry.setPool(
-            pM, 3, address(new MockERC20(18)), _coins(address(new MockERC20(18)), address(new MockERC20(18))), 2
+        MockIncentivePlatform pVotium = new MockIncentivePlatform(address(token));
+        MockIncentivePlatform pVoteMarket = new MockIncentivePlatform(address(token));
+        MockListingController pCtl = new MockListingController(controllerDao, int128(2));
+        vm.chainId(1);
+        CurveGaugeLister authCore = new CurveGaugeLister(
+            daoOwner,
+            address(token),
+            address(pCtl),
+            address(fd),
+            CurveGaugeLister.PlatformConfig(address(pVotium), address(pVoteMarket), 5000),
+            address(v)
         );
-        registry.setGauge(pM, 3, 0, gM, 0);
-        listPaidExpectRevert(pM, gM, 0, 3);
-
-        // killed at admission.
-        MockGauge(gauge).setKilled(true);
-        listPaidExpectRevert(pool, gauge, 0, 0);
-
-        // invalid derived type: out of range both ways.
-        (address pT, address gT,) =
-            deployAuthenticatedPoolWith(4, 0, address(new MockERC20(18)), address(new MockERC20(18)), 2, int128(7));
-        listPaidExpectRevert(pT, gT, 0, 4);
-        (address pU, address gU,) =
-            deployAuthenticatedPoolWith(5, 0, address(new MockERC20(18)), address(new MockERC20(18)), 2, int128(-1));
-        listPaidExpectRevert(pU, gU, 0, 5);
-        // control: a fresh valid fixture still lists after the negatives.
-        (address poolW, address gaugeW,) = deployAuthenticatedPool(9, 0);
-        listPaid(poolW, gaugeW, 0, 9);
-        assertTrue(lister.getListing(gaugeW).status == CurveGaugeLister.Status.Active, "control listed");
-    }
-
-    function test_AdmissionValidatesCoinCountAndAddresses() public {
-        // n below 2.
-        (address p1, address g1) = deployCoinPool(0, 1, address(new MockERC20(18)), address(new MockERC20(18)));
-        listPaidExpectRevert(p1, g1, 0, 0);
-        // n above the fixed array bound.
-        (address p9, address g9) = deployCoinPool(1, 9, address(new MockERC20(18)), address(new MockERC20(18)));
-        listPaidExpectRevert(p9, g9, 0, 1);
-        // n == 8 accepted under the default bound (all eight slots live).
-        (address p8, address g8) = deployFullCoinPool(2, 8);
-        listPaid(p8, g8, 0, 2);
-        // n above a narrowed owner config.
+        vm.prank(controllerDao);
+        pCtl.setLister(address(authCore));
+        pVotium.setLister(address(authCore));
+        pVoteMarket.setLister(address(authCore));
         vm.prank(daoOwner);
-        lister.setAdmissionConfig(CurveGaugeLister.AdmissionConfig(address(registry), 4));
-        (address p6, address g6) = deployFullCoinPool(3, 6);
-        listPaidExpectRevert(p6, g6, 0, 3);
-        vm.prank(daoOwner);
-        lister.setAdmissionConfig(CurveGaugeLister.AdmissionConfig(address(registry), 8));
-
-        // duplicate coins.
-        MockERC20 dup = new MockERC20(18);
-        (address pd, address gd) = deployCoinPool(4, 2, address(dup), address(dup));
-        listPaidExpectRevert(pd, gd, 0, 4);
-        // zero coin inside n.
-        (address pz, address gz) = deployCoinPool(5, 2, address(new MockERC20(18)), address(0));
-        listPaidExpectRevert(pz, gz, 0, 5);
-        // EOA coin.
-        (address pe, address ge) = deployCoinPool(6, 2, address(new MockERC20(18)), actor("eoaCoin"));
-        listPaidExpectRevert(pe, ge, 0, 6);
-        // invalid indices.
-        listPaidExpectRevert(p8, g8, 0, 10);
-        (address pBig, address gBig) = deployCoinPool(7, 2, address(new MockERC20(18)), address(new MockERC20(18)));
-        listPaidExpectRevert(pBig, gBig, 10, 7);
-        _indexBoundRejections(pBig, gBig);
-
-        // padded zero slots after n are ignored (fixture keeps slots 2..7 zero).
-        (address pp, address pg) = deployCoinPool(8, 2, address(new MockERC20(18)), address(new MockERC20(18)));
-        listPaid(pp, pg, 0, 8);
-    }
-
-    function deployCoinPool(uint256 handlerId, uint256 nCoins, address c0, address c1)
-        internal
-        returns (address pool, address gauge)
-    {
-        address lp = address(new MockERC20(18));
-        pool = address(new MockPool());
-        gauge = address(new MockGauge(lp));
-        registry.setPool(pool, handlerId, lp, _coins(c0, c1), nCoins);
-        registry.setGauge(pool, handlerId, 0, gauge, 0);
-    }
-
-    /// @dev review1 finding 4: fresh records authenticated UNDER the
-    /// out-of-range indices, so only the product's explicit bound can reject;
-    /// the rejection is isolated to IndexOutOfRange with full rollback.
-    function _indexBoundRejections(address pBig, address gBig) internal {
-        (address pH, address gH) = deployCoinPool(10, 2, address(new MockERC20(18)), address(new MockERC20(18)));
-        expectIndexOutOfRangeReject(pH, gH, 0, 10);
-        registry.setGauge(pBig, 7, 10, gBig, 0); // authenticate at index 10
-        expectIndexOutOfRangeReject(pBig, gBig, 10, 7);
-    }
-
-    /// @dev List must be rejected by the plan's explicit index bound
-    /// (CurveGaugeLister.IndexOutOfRange), never incidentally, with a full
-    /// rollback of fee, escrow and controller additions.
-    function expectIndexOutOfRangeReject(address pool, address gauge, uint256 gaugeIndex, uint256 handlerId) internal {
-        uint256 payerBefore = token.balanceOf(payer);
-        uint256 listerBefore = token.balanceOf(address(lister));
-        uint256 escrowBefore = lister.totalEscrow();
-        uint256 addsBefore = controller.addCalls();
-        vm.prank(payer);
-        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.IndexOutOfRange.selector));
-        lister.listGauge(pool, gauge, gaugeIndex, handlerId);
-        assertNoRecord(gauge);
-        assertEq(token.balanceOf(payer), payerBefore, "no fee on index rejection");
-        assertEq(token.balanceOf(address(lister)), listerBefore, "no custody gain on index rejection");
-        assertEq(lister.totalEscrow(), escrowBefore, "no liability change on index rejection");
-        assertEq(controller.addCalls(), addsBefore, "no addition on index rejection");
-    }
-
-    /// @dev Pool whose FIRST n slots all hold distinct live ERC20s (fixtures
-    /// for the valid full-width arities).
-    function deployFullCoinPool(uint256 handlerId, uint256 n) internal returns (address pool, address gauge) {
-        address lp = address(new MockERC20(18));
-        pool = address(new MockPool());
-        gauge = address(new MockGauge(lp));
-        address[8] memory coins;
-        for (uint256 i = 0; i < n; ++i) {
-            coins[i] = address(new MockERC20(18));
-        }
-        registry.setPool(pool, handlerId, lp, coins, n);
-        registry.setGauge(pool, handlerId, 0, gauge, 0);
-    }
-
-    function test_AdmissionAllowsNativeCoinAndUnfundedPool() public {
-        // native sentinel + arbitrary ERC20 coin.
-        (address pN, address gN, address lpN) =
-            deployAuthenticatedPoolWith(0, 0, NATIVE, address(new MockERC20(18)), 2, 0);
-        listPaid(pN, gN, 0, 0);
-        assertTrue(lister.getListing(gN).status == CurveGaugeLister.Status.Active, "native coin admitted");
-
-        // zero-liquidity/zero-supply LP fixture (no mint, no reserves).
-        assertEq(IERC20Minimal(lpN).balanceOf(address(0)), 0, "lp unused");
-        (address pZ, address gZ, address lpZ) = deployAuthenticatedPool(1, 0);
-        assertEq(IERC20Minimal(lpZ).balanceOf(pZ), 0, "pool holds no LP");
-        listPaid(pZ, gZ, 0, 1);
-        assertTrue(lister.getListing(gZ).status == CurveGaugeLister.Status.Active, "unfunded pool admitted");
-
-        // pool that IS its LP token: MockERC20 used as both addresses.
-        MockERC20 selfPool = new MockERC20(18);
-        address selfGauge = address(new MockGauge(address(selfPool)));
-        registry.setPool(address(selfPool), 2, address(selfPool), _coins(address(new MockERC20(18)), NATIVE), 2);
-        registry.setGauge(address(selfPool), 2, 0, selfGauge, 1);
-        listPaid(address(selfPool), selfGauge, 0, 2);
-        assertEq(lister.getListing(selfGauge).gaugeType, int128(1), "pool==LP admitted");
-
-        // unrelated payer (no relationship to pool/gauge/lister) with only the
-        // fee: no voter-overlap check exists to block it.
-        address randomPayer = actor("randomPayer");
-        (address pR, address gR) = deployCoinPool(3, 2, address(new MockERC20(18)), address(new MockERC20(18)));
-        token.mint(randomPayer, FEE);
-        vm.startPrank(randomPayer);
-        token.approve(address(lister), FEE);
-        lister.listGauge(pR, gR, 0, 3);
+        authCore.setPaused(false);
+        vm.startPrank(payer);
+        token.approve(address(authCore), type(uint256).max);
         vm.stopPrank();
-        assertEq(lister.getListing(gR).payer, randomPayer, "unrelated lister accepted");
+
+        address lp = address(new MockERC20(18));
+        FactoryClaimGauge honest = new FactoryClaimGauge(lp, address(f));
+        f.setGauge(lp, address(honest));
+        // Spoof: copies the same legitimate getter shapes — it reports the
+        // authenticated LP and the trusted factory — but the factory's
+        // reverse association has never been set for it.
+        FactoryClaimGauge spoof = new FactoryClaimGauge(lp, address(f));
+
+        vm.prank(payer);
+        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.UntrustedGauge.selector, address(spoof)));
+        authCore.listGauge(address(spoof));
+        assertEq(
+            uint8(authCore.getListing(address(spoof)).status), uint8(CurveGaugeLister.Status.Unlisted), "spoof unlisted"
+        );
+        assertEq(pCtl.addCalls(), 0, "spoof added nothing");
+        assertEq(authCore.totalEscrow(), 0, "spoof paid no fee");
+
+        // Plain gauge without any factory claim: also refused by the
+        // reciprocal policy (no registry gate exists to bypass).
+        address plainGauge = address(new MockGauge(address(new MockERC20(18))));
+        vm.prank(payer);
+        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.UntrustedGauge.selector, plainGauge));
+        authCore.listGauge(plainGauge);
+
+        // Honest control on the same world.
+        vm.prank(payer);
+        authCore.listGauge(address(honest));
+        assertEq(
+            uint8(authCore.getListing(address(honest)).status), uint8(CurveGaugeLister.Status.Active), "honest listed"
+        );
+        assertEq(authCore.totalEscrow(), FEE, "honest fee");
+    }
+
+    /// @notice H3 §8.3 rewrite of the invalid-addresses/LP/killed identity:
+    /// zero and EOA gauges, an unusable (reverting) kill read, an observed-
+    /// true kill flag and an absent controller type 0 are refused with no
+    /// fee/record/liability effect; there is NO universal LP prerequisite —
+    /// a healthy code-bearing gauge with an arbitrary reported LP token (a
+    /// zero liquidity fixture) lists on the AlwaysTrue validator world
+    /// exactly like the honest one.
+    function test_H3_AdmissionRejectsInvalidGaugeAndKilledFlag() public {
+        // (a) zero gauge.
+        listPaidExpectRevert(address(0));
+        // (b) EOA gauge: NoCode.
+        address eoaGauge = actor("eoaGauge");
+        vm.prank(payer);
+        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.NoCode.selector, eoaGauge));
+        lister.listGauge(eoaGauge);
+        // (c) kill flag true at admission.
+        (address poolK, address gaugeK,) = deployAuthenticatedPool(1, 0);
+        MockGauge(gaugeK).setKilled(true);
+        vm.prank(payer);
+        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.GaugeKilledAtAdmission.selector));
+        lister.listGauge(gaugeK);
+        assertNoRecord(gaugeK);
+        // (d) unusable kill flag read: the fault PROPAGATES (fail closed);
+        // it is never treated as false-or-kill silently.
+        (address poolR, address gaugeR,) = deployAuthenticatedPool(2, 0);
+        MockGauge(gaugeR).setKilledReadRevert(true);
+        vm.prank(payer);
+        vm.expectRevert(MockGauge.KilledReadFailed.selector);
+        lister.listGauge(gaugeR);
+        assertNoRecord(gaugeR);
+        assertEq(token.balanceOf(address(lister)), 0, "no fee behind the fault");
+        assertEq(controller.addCalls(), 0, "no add behind the fault");
+
+        // (e) controller without a valid type 0: BadGaugeType before any
+        // fee/record/add effect, on a freshly bound core.
+        MockListingController zeroTypeCtl = new MockListingController(controllerDao, int128(0));
+        MockIncentivePlatform zVotium = new MockIncentivePlatform(address(token));
+        MockIncentivePlatform zVoteMarket = new MockIncentivePlatform(address(token));
+        vm.chainId(1);
+        CurveGaugeLister zeroTypeCore = new CurveGaugeLister(
+            daoOwner,
+            address(token),
+            address(zeroTypeCtl),
+            address(fd),
+            CurveGaugeLister.PlatformConfig(address(zVotium), address(zVoteMarket), 5000),
+            address(new AlwaysTrueTrustedValidator())
+        );
+        vm.prank(controllerDao);
+        zeroTypeCtl.setLister(address(zeroTypeCore));
+        zVotium.setLister(address(zeroTypeCore));
+        zVoteMarket.setLister(address(zeroTypeCore));
+        vm.prank(daoOwner);
+        zeroTypeCore.setPaused(false);
+        (address poolT, address gaugeT,) = deployAuthenticatedPool(3, 0);
+        poolT;
+        uint256 payerBeforeT = token.balanceOf(payer);
+        vm.prank(payer);
+        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.BadGaugeType.selector));
+        zeroTypeCore.listGauge(gaugeT);
+        assertEq(
+            uint8(zeroTypeCore.getListing(gaugeT).status),
+            uint8(CurveGaugeLister.Status.Unlisted),
+            "no record without type 0"
+        );
+        assertEq(zeroTypeCore.totalEscrow(), 0, "no liability without type 0");
+        assertEq(token.balanceOf(payer), payerBeforeT, "no fee without type 0");
+        assertEq(zeroTypeCtl.addCalls(), 0, "no add attempt without type 0");
+
+        // (f) healthy controls: no LP prerequisite — the marker LP is an
+        // EOA-ish address here and the LP-less root shape passes on its own
+        // family policy; both list on this AlwaysTrue world.
+        (address poolW, address gaugeW, address eoaLp) =
+            (address(new MockPool()), address(new MockGauge(actor("someLp"))), actor("someLp2"));
+        eoaLp;
+        vm.prank(payer);
+        lister.listGauge(gaugeW);
+        assertEq(uint8(lister.getListing(gaugeW).status), uint8(CurveGaugeLister.Status.Active), "control listed");
+    }
+
+    /// @notice H3 §8.3 rewrite of the same-pool distinct-gauges identity:
+    /// no global pool/vault-address uniqueness rule exists. Two distinct
+    /// individually authenticated gauges that SHARE one reported LP address
+    /// both list; uniqueness is per-gauge, forever.
+    function test_H3_DistinctAuthenticatedGaugesCanList() public {
+        address lp = address(new MockERC20(18));
+        address gauge1 = address(new MockGauge(lp));
+        address gauge2 = address(new MockGauge(lp));
+
+        listPaid(address(0), gauge1);
+        listPaid(address(0), gauge2);
+
+        assertEq(lister.totalEscrow(), 2 * FEE, "both fees held");
+        assertEq(token.balanceOf(address(lister)), 2 * FEE, "both fees in");
+        assertEq(uint8(lister.getListing(gauge1).status), uint8(CurveGaugeLister.Status.Active), "g1 active");
+        assertEq(uint8(lister.getListing(gauge2).status), uint8(CurveGaugeLister.Status.Active), "g2 active");
+        assertEq(lister.getListing(gauge1).gaugeType, int128(0), "g1 type 0");
+        assertEq(lister.getListing(gauge2).gaugeType, int128(0), "g2 type 0");
+        assertEq(controller.gauge_types(gauge1), int128(0), "g1 canonical type 0");
+        assertEq(controller.gauge_types(gauge2), int128(0), "g2 canonical type 0");
+        // Same reported LP, distinct gauges: the shared-address shape the
+        // old registry model refused to distinguish is now plainly legal.
+        assertEq(MockGauge(gauge1).lp_token(), MockGauge(gauge2).lp_token(), "shared LP fixture shape");
+    }
+
+    /// @notice H3 §8.3 rewrite of the admission+platforms configuration
+    /// identity: only the platform configuration remains owner-configurable.
+    /// All platform/split/aliasing/owner-atomicity and zero-share cells are
+    /// retained; the registry setters and reads are gone with the MetaRegistry
+    /// prerequisite (a deleted property is not re-proven).
+    function test_H3_OnlyOwnerCanConfigurePlatforms() public {
+        CurveGaugeLister.PlatformConfig memory goodPlatforms =
+            CurveGaugeLister.PlatformConfig(address(votium), address(voteMarket), 5000);
+
+        // unauthorized
+        vm.prank(stranger);
+        vm.expectRevert();
+        lister.setPlatformConfig(goodPlatforms);
+
+        // invalid platform configs reject atomically
+        vm.startPrank(daoOwner);
+        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.BadPlatformConfig.selector));
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(voteMarket), 10001));
+        vm.expectRevert();
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(0), address(voteMarket), 5000));
+        vm.expectRevert();
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(actor("eoaVotium"), address(voteMarket), 5000));
+        MockIncentivePlatform wrongToken = new MockIncentivePlatform(address(otherToken));
+        vm.expectRevert();
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(wrongToken), address(voteMarket), 5000));
+        // review1 finding 9: a mixed split onto identical endpoints is
+        // refused by the shared validator; every aliased combination
+        // rejects atomically.
+        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.BadPlatformConfig.selector));
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(votium), 5000));
+        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.BadPlatformConfig.selector));
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(voteMarket), address(voteMarket), 1));
+        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.BadPlatformConfig.selector));
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(votium), 9999));
+        vm.stopPrank();
+        CurveGaugeLister.PlatformConfig memory stillPlat = lister.getPlatformConfig();
+        assertEq(stillPlat.votium, address(votium), "platform atomic");
+        assertEq(stillPlat.voteMarket, address(voteMarket), "platform atomic 2");
+        assertEq(uint256(stillPlat.votiumBps), 5000, "platform atomic 3");
+
+        // zero-share side may be the zero address
+        vm.prank(daoOwner);
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(0), address(voteMarket), 0));
+        assertEq(uint256(lister.getPlatformConfig().votiumBps), 0, "zero-share accepted");
+        vm.prank(daoOwner);
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(0), 10000));
+        assertEq(lister.getPlatformConfig().voteMarket, address(0), "zero-share complement accepted");
+        // A single-share config keeps even an aliased never-called side
+        // acceptable.
+        vm.prank(daoOwner);
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(votium), 0));
+        assertEq(lister.getPlatformConfig().votium, address(votium), "aliased single share accepted");
+
+        // Prospective configuration stays owner-only and future-only: a
+        // staged unbound endpoint is legal to configure (staging), while
+        // paid admission against it is separately refused (AuditH01 cells).
+        MockIncentivePlatform staged = new MockIncentivePlatform(address(token));
+        vm.prank(daoOwner);
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(staged), 5000));
+        assertEq(lister.getPlatformConfig().voteMarket, address(staged), "future endpoint staged");
+        (address poolS, address gaugeS,) = deployAuthenticatedPool(9, 0);
+        poolS;
+        vm.prank(payer);
+        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.PlatformNotReady.selector, address(staged)));
+        lister.listGauge(gaugeS);
+        assertNoRecord(gaugeS);
+        vm.prank(daoOwner);
+        lister.setPlatformConfig(goodPlatforms);
+        listPaid(address(0), gaugeS);
+        assertEq(uint8(lister.getListing(gaugeS).status), uint8(CurveGaugeLister.Status.Active), "bound config lists");
     }
 
     function test_DoubleListingRejectedAcrossAllPathsAndTerminalStates() public {
         // paid -> paid and paid -> DAO on one gauge.
         (address poolA, address gaugeA,) = deployAuthenticatedPool(0, 0);
-        listPaid(poolA, gaugeA, 0, 0);
+        listPaid(poolA, gaugeA);
         uint256 payerBefore = token.balanceOf(payer);
-        listPaidExpectRevert(poolA, gaugeA, 0, 0);
-        listDaoExpectRevert(poolA, gaugeA, 0, 0, 0);
+        listPaidExpectRevert(gaugeA);
+        listDaoExpectRevert(gaugeA, 0);
         assertEq(token.balanceOf(payer), payerBefore, "no second fee (paid repeats)");
         assertEq(controller.addCalls(), 1, "no second addition");
 
         // DAO -> paid and DAO -> DAO on another gauge.
         (address poolB, address gaugeB,) = deployAuthenticatedPool(1, 0);
-        listDao(poolB, gaugeB, 0, 1, 0);
-        listPaidExpectRevert(poolB, gaugeB, 0, 1);
-        listDaoExpectRevert(poolB, gaugeB, 0, 1, 3);
+        listDao(poolB, gaugeB, 0);
+        listPaidExpectRevert(gaugeB);
+        listDaoExpectRevert(gaugeB, 3);
         assertEq(controller.addCalls(), 2, "no additions from rejected paths");
 
         // After exhaustion: re-listing both ways is rejected.
         (address poolC, address gaugeC,) = deployAuthenticatedPool(2, 0);
-        listPaid(poolC, gaugeC, 0, 2);
+        listPaid(poolC, gaugeC);
         vm.warp(T0 + 4 * WEEK);
         (uint256 r, uint256 c) = lister.checkpoint(gaugeC);
         assertEq(r, FEE, "exhausted");
         assertEq(c, 0, "no confiscation");
-        listPaidExpectRevert(poolC, gaugeC, 0, 2);
-        listDaoExpectRevert(poolC, gaugeC, 0, 2, 0);
+        listPaidExpectRevert(gaugeC);
+        listDaoExpectRevert(gaugeC, 0);
 
         // After confiscation: terminal, never re-admittable.
         (address poolD, address gaugeD,) = deployAuthenticatedPool(3, 0);
-        listPaid(poolD, gaugeD, 0, 3);
+        listPaid(poolD, gaugeD);
         killGauge(gaugeD);
         lister.confiscate(gaugeD);
-        listPaidExpectRevert(poolD, gaugeD, 0, 3);
-        listDaoExpectRevert(poolD, gaugeD, 0, 3, 0);
+        listPaidExpectRevert(gaugeD);
+        listDaoExpectRevert(gaugeD, 0);
+
+        // After expiry: terminal, never re-admittable — and a PAST-DEADLINE
+        // record that has not been settled yet (still Active) is likewise
+        // never re-admittable: the clock alone never reopens admission.
+        (address poolF, address gaugeF,) = deployAuthenticatedPool(5, 0);
+        uint256 listedF = block.timestamp; // T0 + 4 weeks (warp above)
+        listPaid(poolF, gaugeF);
+        vm.warp(listedF + 12 * WEEK);
+        listPaidExpectRevert(gaugeF);
+        listDaoExpectRevert(gaugeF, 0);
+        assertEq(
+            uint8(lister.getListing(gaugeF).status),
+            uint8(CurveGaugeLister.Status.Active),
+            "clock moved, status did not"
+        );
+        lister.confiscate(gaugeF);
+        assertEq(uint8(lister.getListing(gaugeF).status), uint8(CurveGaugeLister.Status.Expired), "expired terminal");
+        listPaidExpectRevert(gaugeF);
+        listDaoExpectRevert(gaugeF, 0);
 
         // Externally controller-listed gauge: the controller's permanent
         // registry rejects it on both paths. CX-NEG: name the exact checked
@@ -743,38 +785,17 @@ contract CurveGaugeListerTest is TestBase {
         uint256 payerBeforeE = token.balanceOf(payer);
         vm.prank(payer);
         vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.ControllerRegistryOccupied.selector, gaugeE));
-        lister.listGauge(poolE, gaugeE, 0, 4);
+        lister.listGauge(gaugeE);
         vm.prank(daoOwner);
         vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.ControllerRegistryOccupied.selector, gaugeE));
-        lister.listGaugeNoEscrow(poolE, gaugeE, 0, 4, 0);
+        lister.listGaugeNoEscrow(gaugeE, 0);
         assertEq(token.balanceOf(payer), payerBeforeE, "no fee for controller-listed rejection");
     }
 
-    function listDaoExpectRevert(address pool, address gauge, uint256 gaugeIndex, uint256 handlerId, uint256 weight)
-        internal
-    {
+    function listDaoExpectRevert(address gauge, uint256 weight) internal {
         vm.prank(daoOwner);
         vm.expectRevert();
-        lister.listGaugeNoEscrow(pool, gauge, gaugeIndex, handlerId, weight);
-    }
-
-    function test_DistinctAuthenticatedGaugesForSamePoolCanList() public {
-        address lp = address(new MockERC20(18));
-        address pool = address(new MockPool());
-        address gauge1 = address(new MockGauge(lp));
-        address gauge2 = address(new MockGauge(lp));
-        registry.setPool(pool, 0, lp, _coins(address(new MockERC20(18)), address(new MockERC20(18))), 2);
-        registry.setGauge(pool, 0, 0, gauge1, 0);
-        registry.setGauge(pool, 0, 1, gauge2, 1);
-
-        listPaid(pool, gauge1, 0, 0);
-        listPaid(pool, gauge2, 1, 0);
-
-        assertEq(lister.totalEscrow(), 2 * FEE, "both fees held");
-        assertEq(token.balanceOf(address(lister)), 2 * FEE, "both fees in");
-        assertEq(uint8(lister.getListing(gauge1).status), uint8(CurveGaugeLister.Status.Active), "g1 active");
-        assertEq(uint8(lister.getListing(gauge2).status), uint8(CurveGaugeLister.Status.Active), "g2 active");
-        assertEq(lister.getListing(gauge2).gaugeType, int128(1), "per-gauge type");
+        lister.listGaugeNoEscrow(gauge, weight);
     }
 
     // ---------------------------------------------------------------
@@ -791,14 +812,14 @@ contract CurveGaugeListerTest is TestBase {
         (address poolN, address gaugeN,) = deployAuthenticatedPool(9, 0);
         vm.prank(stranger);
         vm.expectRevert();
-        lister.listGaugeNoEscrow(poolN, gaugeN, 0, 9, 0);
+        lister.listGaugeNoEscrow(gaugeN, 0);
         assertNoRecord(gaugeN);
         assertEq(controller.addCalls(), 0, "no addition from the free-attempt");
 
         (address poolA, address gaugeA,) = deployAuthenticatedPool(0, 0);
-        listDao(poolA, gaugeA, 0, 0, 0);
+        listDao(poolA, gaugeA, 0);
         (address poolB, address gaugeB,) = deployAuthenticatedPool(1, 0);
-        listDao(poolB, gaugeB, 0, 1, 3);
+        listDao(poolB, gaugeB, 3);
 
         CurveGaugeLister.Listing memory recA = lister.getListing(gaugeA);
         assertEq(uint8(recA.status), uint8(CurveGaugeLister.Status.DaoExempt), "DaoExempt");
@@ -859,9 +880,9 @@ contract CurveGaugeListerTest is TestBase {
 
     function test_OwnerPauseOnlyBlocksPermissionlessAdmission() public {
         (address poolLive, address gaugeLive,) = deployAuthenticatedPool(0, 0);
-        listPaid(poolLive, gaugeLive, 0, 0);
+        listPaid(poolLive, gaugeLive);
         (address poolKill, address gaugeKill,) = deployAuthenticatedPool(1, 0);
-        listPaid(poolKill, gaugeKill, 0, 1);
+        listPaid(poolKill, gaugeKill);
 
         vm.prank(stranger);
         vm.expectRevert();
@@ -873,12 +894,13 @@ contract CurveGaugeListerTest is TestBase {
         assertTrue(lister.paused(), "paused");
 
         // paid admission blocked
-        (address poolC, address gaugeC) = deployCoinPool(3, 2, address(new MockERC20(18)), address(new MockERC20(18)));
-        listPaidExpectRevert(poolC, gaugeC, 0, 3);
+        (address poolC, address gaugeC,) = deployAuthenticatedPool(3, 0);
+        poolC;
+        listPaidExpectRevert(gaugeC);
 
         // DAO-free addition continues
         (address poolD, address gaugeD,) = deployAuthenticatedPool(4, 0);
-        listDao(poolD, gaugeD, 0, 4, 2);
+        listDao(poolD, gaugeD, 2);
         assertEq(
             uint8(lister.getListing(gaugeD).status), uint8(CurveGaugeLister.Status.DaoExempt), "dao path while paused"
         );
@@ -897,91 +919,8 @@ contract CurveGaugeListerTest is TestBase {
         // unpause restores admission
         vm.prank(daoOwner);
         lister.setPaused(false);
-        listPaid(poolC, gaugeC, 0, 3);
+        listPaid(poolC, gaugeC);
         assertEq(uint8(lister.getListing(gaugeC).status), uint8(CurveGaugeLister.Status.Active), "unpaused admission");
-    }
-
-    function test_OnlyOwnerCanConfigureAdmissionAndPlatforms() public {
-        CurveGaugeLister.AdmissionConfig memory goodAdmission = CurveGaugeLister.AdmissionConfig(address(registry), 8);
-        CurveGaugeLister.PlatformConfig memory goodPlatforms =
-            CurveGaugeLister.PlatformConfig(address(votium), address(voteMarket), 5000);
-
-        // unauthorized
-        vm.prank(stranger);
-        vm.expectRevert();
-        lister.setAdmissionConfig(goodAdmission);
-        vm.prank(stranger);
-        vm.expectRevert();
-        lister.setPlatformConfig(goodPlatforms);
-
-        // invalid admission configs reject atomically
-        vm.startPrank(daoOwner);
-        vm.expectRevert();
-        lister.setAdmissionConfig(CurveGaugeLister.AdmissionConfig(address(registry), 1));
-        vm.expectRevert();
-        lister.setAdmissionConfig(CurveGaugeLister.AdmissionConfig(address(registry), 9));
-        vm.expectRevert();
-        lister.setAdmissionConfig(CurveGaugeLister.AdmissionConfig(address(0), 8));
-        vm.expectRevert();
-        lister.setAdmissionConfig(CurveGaugeLister.AdmissionConfig(actor("eoaRegistry"), 8));
-        vm.stopPrank();
-        CurveGaugeLister.AdmissionConfig memory stillAdm = lister.getAdmissionConfig();
-        assertEq(stillAdm.registry, address(registry), "admission atomic");
-        assertEq(uint256(stillAdm.maxCoins), 8, "maxCoins atomic");
-
-        // valid admission change affects new admissions only
-        (address poolNew,) = deployCoinPool(5, 2, address(new MockERC20(18)), address(new MockERC20(18)));
-        (, address gaugeNew, address lpNew) = deployAuthenticatedPool(6, 0);
-        registry2.setPool(poolNew, 6, lpNew, _coins(address(new MockERC20(18)), address(new MockERC20(18))), 2);
-        registry2.setGauge(poolNew, 6, 0, gaugeNew, 0);
-        vm.prank(daoOwner);
-        lister.setAdmissionConfig(CurveGaugeLister.AdmissionConfig(address(registry2), 8));
-        assertEq(lister.getAdmissionConfig().registry, address(registry2), "config stored");
-        // the old-registry pool no longer admits
-        (address poolOld, address gaugeOld) =
-            deployCoinPool(7, 2, address(new MockERC20(18)), address(new MockERC20(18)));
-        listPaidExpectRevert(poolOld, gaugeOld, 0, 7);
-        // the registry2-authenticated gauge does
-        listPaid(poolNew, gaugeNew, 0, 6);
-
-        // invalid platform configs reject atomically
-        vm.startPrank(daoOwner);
-        vm.expectRevert();
-        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(voteMarket), 10001));
-        vm.expectRevert();
-        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(0), address(voteMarket), 5000));
-        vm.expectRevert();
-        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(actor("eoaVotium"), address(voteMarket), 5000));
-        MockIncentivePlatform wrongToken = new MockIncentivePlatform(address(otherToken));
-        vm.expectRevert();
-        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(wrongToken), address(voteMarket), 5000));
-        // review1 finding 9 (absorbed from the retired setter-only test): a
-        // mixed split onto identical endpoints is refused by the shared
-        // validator; every aliased combination rejects atomically.
-        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.BadPlatformConfig.selector));
-        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(votium), 5000));
-        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.BadPlatformConfig.selector));
-        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(voteMarket), address(voteMarket), 1));
-        vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.BadPlatformConfig.selector));
-        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(votium), 9999));
-        vm.stopPrank();
-        CurveGaugeLister.PlatformConfig memory stillPlat = lister.getPlatformConfig();
-        assertEq(stillPlat.votium, address(votium), "platform atomic");
-        assertEq(stillPlat.voteMarket, address(voteMarket), "platform atomic 2");
-        assertEq(uint256(stillPlat.votiumBps), 5000, "platform atomic 3");
-
-        // zero-share side may be the zero address
-        vm.prank(daoOwner);
-        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(0), address(voteMarket), 0));
-        assertEq(uint256(lister.getPlatformConfig().votiumBps), 0, "zero-share accepted");
-        vm.prank(daoOwner);
-        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(0), 10000));
-        assertEq(lister.getPlatformConfig().voteMarket, address(0), "zero-share complement accepted");
-        // A single-share config keeps even an aliased never-called side
-        // acceptable (absorbed from the retired setter-only test).
-        vm.prank(daoOwner);
-        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(votium), 0));
-        assertEq(lister.getPlatformConfig().votium, address(votium), "aliased single share accepted");
     }
 
     // review1 finding 9: a mixed split onto identical endpoints makes the
@@ -990,7 +929,6 @@ contract CurveGaugeListerTest is TestBase {
     // configuration time; 0/10000 single-share configs keep working.
 
     function test_ConstructorRejectsAliasedEndpoints() public {
-        CurveGaugeLister.AdmissionConfig memory adm = CurveGaugeLister.AdmissionConfig(address(registry), 8);
         // Created BEFORE the armed reverts: the validator CREATE would
         // otherwise consume the next-call expectation.
         address okValidator = address(new AlwaysTrueTrustedValidator());
@@ -1001,7 +939,6 @@ contract CurveGaugeListerTest is TestBase {
             address(token),
             address(controller),
             address(fd),
-            adm,
             CurveGaugeLister.PlatformConfig(address(votium), address(votium), 5000),
             // Healthy code-bearing validator (created before the armed
             // reverts): the NoCode(validator) guard runs before platform
@@ -1015,7 +952,6 @@ contract CurveGaugeListerTest is TestBase {
             address(token),
             address(controller),
             address(fd),
-            adm,
             CurveGaugeLister.PlatformConfig(address(voteMarket), address(voteMarket), 1),
             okValidator
         );
@@ -1025,7 +961,6 @@ contract CurveGaugeListerTest is TestBase {
             address(token),
             address(controller),
             address(fd),
-            adm,
             CurveGaugeLister.PlatformConfig(address(votium), address(votium), 9999),
             okValidator
         );
@@ -1036,7 +971,6 @@ contract CurveGaugeListerTest is TestBase {
             address(token),
             address(controller),
             address(fd),
-            adm,
             CurveGaugeLister.PlatformConfig(address(0), address(voteMarket), 0),
             okValidator
         );
@@ -1046,7 +980,6 @@ contract CurveGaugeListerTest is TestBase {
             address(token),
             address(controller),
             address(fd),
-            adm,
             CurveGaugeLister.PlatformConfig(address(votium), address(0), 10000),
             okValidator
         );
@@ -1055,7 +988,7 @@ contract CurveGaugeListerTest is TestBase {
 
     function test_PlatformChangesCannotRedirectExistingEscrow() public {
         (address poolA, address gaugeA,) = deployAuthenticatedPool(0, 0);
-        listPaid(poolA, gaugeA, 0, 0);
+        listPaid(poolA, gaugeA);
 
         MockIncentivePlatform votium2 = new MockIncentivePlatform(address(token));
         MockIncentivePlatform voteMarket2 = new MockIncentivePlatform(address(token));
@@ -1084,7 +1017,7 @@ contract CurveGaugeListerTest is TestBase {
         votium2.setLister(address(lister));
         voteMarket2.setLister(address(lister));
         (address poolB, address gaugeB,) = deployAuthenticatedPool(1, 0);
-        listPaid(poolB, gaugeB, 0, 1);
+        listPaid(poolB, gaugeB);
         assertEq(lister.getListing(gaugeB).votium, address(votium2), "new snapshot");
         assertEq(uint256(lister.getListing(gaugeB).votiumBps), 2500, "new bps snapshot");
 
@@ -1093,29 +1026,6 @@ contract CurveGaugeListerTest is TestBase {
         assertEq(rB, QUARTER, "new gauge releases");
         assertEq(token.balanceOf(address(votium2)), (QUARTER * 2500) / 10000, "new split votium");
         assertEq(token.balanceOf(address(voteMarket2)), QUARTER - (QUARTER * 2500) / 10000, "new split votemarket");
-    }
-
-    function test_AdmissionChangeDoesNotRevalidateExistingEscrow() public {
-        (address poolA, address gaugeA,) = deployAuthenticatedPool(0, 0);
-        listPaid(poolA, gaugeA, 0, 0);
-
-        // Swap to a registry that does not know poolA at all.
-        vm.prank(daoOwner);
-        lister.setAdmissionConfig(CurveGaugeLister.AdmissionConfig(address(registry2), 8));
-
-        vm.warp(T0 + WEEK);
-        (uint256 r,) = lister.checkpoint(gaugeA);
-        assertEq(r, QUARTER, "existing escrow settles under dead registry");
-        assertEq(token.balanceOf(address(votium)) + token.balanceOf(address(voteMarket)), QUARTER, "funded");
-
-        // New listings follow the new policy.
-        (address poolB, address gaugeB,) = deployAuthenticatedPool(1, 0);
-        listPaidExpectRevert(poolB, gaugeB, 0, 1);
-        (address poolC, address gaugeC, address lpC) = deployAuthenticatedPool(2, 0);
-        registry2.setPool(poolC, 0, lpC, _coins(address(new MockERC20(18)), address(new MockERC20(18))), 2);
-        registry2.setGauge(poolC, 0, 0, gaugeC, 0);
-        listPaid(poolC, gaugeC, 0, 0);
-        assertEq(lister.getListing(gaugeC).admissionRegistry, address(registry2), "new policy recorded");
     }
 
     function test_TwoStepOwnershipTransfer() public {
@@ -1165,15 +1075,15 @@ contract CurveGaugeListerTest is TestBase {
         (address pool, address gauge,) = deployAuthenticatedPool(3, 0);
         vm.prank(daoOwner);
         vm.expectRevert();
-        lister.listGaugeNoEscrow(pool, gauge, 0, 3, 0);
+        lister.listGaugeNoEscrow(gauge, 0);
         vm.prank(newOwner);
-        lister.listGaugeNoEscrow(pool, gauge, 0, 3, 0);
+        lister.listGaugeNoEscrow(gauge, 0);
         assertEq(uint8(lister.getListing(gauge).status), uint8(CurveGaugeLister.Status.DaoExempt), "new owner path");
     }
 
     function test_NoOwnerWithdrawalOrArbitraryExecutionSurface() public {
         (address pool, address gauge,) = deployAuthenticatedPool(0, 0);
-        listPaid(pool, gauge, 0, 0);
+        listPaid(pool, gauge);
         uint256 listerBal = token.balanceOf(address(lister));
         uint256 ownerBal = token.balanceOf(daoOwner);
 
@@ -1258,7 +1168,7 @@ contract CurveGaugeListerTest is TestBase {
         (address poolA, address gaugeA,) = deployAuthenticatedPool(4, 0);
         vm.prank(payer);
         vm.expectRevert();
-        lister.listGauge(poolA, gaugeA, 0, 4);
+        lister.listGauge(gaugeA);
 
         // (b) Reverting getter: the fault's own selector propagates — proof
         // the revert IS the readiness read, before fee pull, listing effects
@@ -1269,7 +1179,7 @@ contract CurveGaugeListerTest is TestBase {
         (address poolB, address gaugeB,) = deployAuthenticatedPool(5, 0);
         vm.prank(payer);
         vm.expectRevert(FaultyListerGetterPlatform.ListerReadFailed.selector);
-        lister.listGauge(poolB, gaugeB, 0, 5);
+        lister.listGauge(gaugeB);
 
         // (c) Malformed short-return getter: ABI-decode failure reverts.
         FaultyListerGetterPlatform shortRet = new FaultyListerGetterPlatform(address(token), 2);
@@ -1278,7 +1188,7 @@ contract CurveGaugeListerTest is TestBase {
         (address poolC, address gaugeC,) = deployAuthenticatedPool(6, 0);
         vm.prank(payer);
         vm.expectRevert();
-        lister.listGauge(poolC, gaugeC, 0, 6);
+        lister.listGauge(gaugeC);
 
         // Nothing persisted through any failed admission.
         assertEq(token.balanceOf(payer), payerBefore, "readiness failures moved no fee");
@@ -1293,7 +1203,7 @@ contract CurveGaugeListerTest is TestBase {
         assertEq(token.allowance(payer, address(lister)), type(uint256).max, "allowance untouched");
 
         // (d) listGaugeNoEscrow stays independent of platform readiness.
-        listDao(poolA, gaugeA, 0, 4, 0);
+        listDao(poolA, gaugeA, 0);
         assertEq(
             uint8(lister.getListing(gaugeA).status),
             uint8(CurveGaugeLister.Status.DaoExempt),
@@ -1305,14 +1215,14 @@ contract CurveGaugeListerTest is TestBase {
         vm.prank(daoOwner);
         lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(missing), address(voteMarket), 0));
         (address poolD, address gaugeD,) = deployAuthenticatedPool(7, 0);
-        listPaid(poolD, gaugeD, 0, 7);
+        listPaid(poolD, gaugeD);
         assertEq(
             uint8(lister.getListing(gaugeD).status), uint8(CurveGaugeLister.Status.Active), "0-bps skips faulty votium"
         );
         vm.prank(daoOwner);
         lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votium), address(reverting), 10_000));
         (address poolE, address gaugeE,) = deployAuthenticatedPool(8, 0);
-        listPaid(poolE, gaugeE, 0, 8);
+        listPaid(poolE, gaugeE);
         assertEq(
             uint8(lister.getListing(gaugeE).status),
             uint8(CurveGaugeLister.Status.Active),
@@ -1325,7 +1235,7 @@ contract CurveGaugeListerTest is TestBase {
         uint256 fdCalls = fd.checkpointCalls();
         uint256 deposits = votium.depositCount() + voteMarket.depositCount();
         (address poolF, address gaugeF,) = deployAuthenticatedPool(9, 0);
-        listPaid(poolF, gaugeF, 0, 9);
+        listPaid(poolF, gaugeF);
         assertEq(fd.checkpointCalls(), fdCalls, "admission performs no FeeDistributor checkpoint");
         assertEq(votium.depositCount() + voteMarket.depositCount(), deposits, "admission calls no platform deposit");
     }

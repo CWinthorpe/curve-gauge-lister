@@ -6,6 +6,9 @@ optimizer = true
 optimizer_runs = 200
 evm_version = "paris"
 solc_version = "0.8.30"
+# Release-gate builds carry the recursive storage layout so shared ABI tests
+# read fresh candidate artifacts (HYBRID3 §8.5 G0).
+extra_output = ["storageLayout"]
 
 [profile.fork]
 test = "fork"
@@ -13,3 +16,4 @@ out = "out-fork"
 cache_path = "cache-fork"
 evm_version = "cancun"
 chain_id = 1
+extra_output = ["storageLayout"]

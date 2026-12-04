@@ -13,7 +13,6 @@ import {AdapterOwnable} from "../../contracts/libraries/AdapterOwnable.sol";
 import {MockERC20} from "../../contracts/mocks/MockERC20.sol";
 import {MockPool} from "../../contracts/mocks/MockPool.sol";
 import {MockGauge} from "../../contracts/mocks/MockGauge.sol";
-import {MockCurveRegistry} from "../../contracts/mocks/MockCurveRegistry.sol";
 import {MockListingController} from "../../contracts/mocks/MockListingController.sol";
 import {MockFeeDistributor} from "../../contracts/mocks/MockFeeDistributor.sol";
 import {MockVotiumV2} from "../../contracts/mocks/MockVotiumV2.sol";
@@ -82,7 +81,6 @@ contract AdapterConfigR2Test is TestBase {
     address internal constant VM_L2 = 0x8c2c5A295450DDFf4CB360cA73FCCC12243D14D9;
 
     MockERC20 internal token;
-    MockCurveRegistry internal registry;
     MockListingController internal controller;
     MockFeeDistributor internal fd;
     MockVotiumV2 internal votiumMock;
@@ -107,7 +105,6 @@ contract AdapterConfigR2Test is TestBase {
         stranger = actor("stranger");
 
         token = new MockERC20(18);
-        registry = new MockCurveRegistry();
         controller = new MockListingController(controllerDao, int128(2));
         vm.warp(T0);
         // The verified CampaignRemoteManager ingress guard requires
@@ -131,7 +128,6 @@ contract AdapterConfigR2Test is TestBase {
             address(token),
             address(controller),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(votiumAdapter), address(vmAdapter), VOTIUM_BPS),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -161,11 +157,6 @@ contract AdapterConfigR2Test is TestBase {
 
     // --------------------------------------------------------------- helpers
 
-    function _coins(address a, address b) internal pure returns (address[8] memory c) {
-        c[0] = a;
-        c[1] = b;
-    }
-
     function deployAuthenticatedPool(uint256 handlerId, uint256 gaugeIndex)
         internal
         returns (address pool, address gauge, address lp)
@@ -173,13 +164,11 @@ contract AdapterConfigR2Test is TestBase {
         lp = address(new MockERC20(18));
         pool = address(new MockPool());
         gauge = address(new MockGauge(lp));
-        registry.setPool(pool, handlerId, lp, _coins(address(new MockERC20(18)), address(new MockERC20(18))), 2);
-        registry.setGauge(pool, handlerId, gaugeIndex, gauge, 0);
     }
 
-    function listPaid(address pool, address gauge, uint256 gaugeIndex, uint256 handlerId) internal {
+    function listPaid(address pool, address gauge) internal {
         vm.prank(payer);
-        lister.listGauge(pool, gauge, gaugeIndex, handlerId);
+        lister.listGauge(gauge);
     }
 
     // ------------------------------------------------------------------ A01
@@ -489,7 +478,7 @@ contract AdapterConfigR2Test is TestBase {
     /// retrying the same maturity settles it.
     function test_R2_RejectedGasSettingsPreserveFundedCheckpoint() public {
         (address pool, address gauge,) = deployAuthenticatedPool(7, 7);
-        listPaid(pool, gauge, 7, 7);
+        listPaid(pool, gauge);
 
         // Safe triple (price stays at the controlled messenger's 1 gwei
         // billing so funded deposits keep succeeding).

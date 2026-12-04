@@ -345,6 +345,12 @@ abstract contract ForkKillSpec is ForkFixture {
             "healthy FD: accounted == custody"
         );
 
+        // HYBRID3 §8.3: to exercise KILL against a 40-week-old FD cursor,
+        // the listing is created RECENTLY relative to that old cursor (29
+        // weeks after sync, 11 weeks before the seizure). The new expiry
+        // dispatch must not mask the kill/flag-read path; listing age and FD
+        // cursor age are independent clocks.
+        fvm.warp(sync + 29 * WEEK);
         Trio memory t = _seedStandard(10_000);
         _killViaProxy(DAO, GAUGE_PRIMARY);
 

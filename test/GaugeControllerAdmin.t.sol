@@ -44,7 +44,10 @@ contract GaugeControllerAdminTest is RouterHarness {
         assertEq(f.r.pendingControllerAdmin(), address(0), "CTOR_EXPLICIT_PINS no pending");
         assertFalse(f.r.retired(), "CTOR_EXPLICIT_PINS not retired");
         // lock is idle (slot 2 == 1)
-        require(rv.load(address(f.r), bytes32(uint256(2))) == bytes32(uint256(1)), "CTOR_EXPLICIT_PINS idle lock");
+        require(
+            rv.load(address(f.r), bytes32(uint256(2))) == bytes32(0),
+            "CTOR_EXPLICIT_PINS slot 2 unassigned (router lock retired)"
+        );
         require(address(f.dao) != address(this), "CTOR_EXPLICIT_PINS deployer distinct from D");
         require(f.c.admin() == address(f.dao), "CTOR_EXPLICIT_PINS C admin is D");
 
@@ -894,18 +897,27 @@ contract GaugeControllerAdminTest is RouterHarness {
         );
         require(g.c.admin() == address(g.r) && !g.r.retired(), "no effects execute");
 
-        // Negative: repeat apply after retirement fails (Retired).
+        // Negative: repeat apply after retirement fails at the LOCAL fresh-
+        // nomination requirement (HYBRID3 §4.2: no fresh commit means apply
+        // rejects, including immediately after a successful prior apply).
+        // The apply lane is NOT gated by retirement — a stale canonical
+        // future_admin alone can never authorize an apply.
         Fixture memory h = _seatedFixture();
         address s2 = address(new RouterSuccessorMock());
         vm.prank(address(h.dao));
         h.r.commit_transfer_ownership(s2);
         vm.prank(address(h.dao));
         h.r.apply_transfer_ownership();
+        require(
+            h.c.future_admin() == s2 && h.r.pendingControllerAdmin() == address(0), "canonical future stays stale-fresh"
+        );
         (bool ok3, bytes memory ret3) = _callFrom(
             address(h.dao), address(h.r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
         );
         require(!ok3, "post-retirement apply accepted");
-        require(_isError(ret3, GaugeControllerAdmin.Retired.selector, ""), "post-retirement apply wrong error");
+        require(
+            _isError(ret3, GaugeControllerAdmin.NoPendingTransfer.selector, ""), "post-retirement apply wrong error"
+        );
     }
 
     // ------------------------------------------------------------------
@@ -1063,7 +1075,11 @@ contract GaugeControllerAdminTest is RouterHarness {
             "one Executed per execute call"
         );
         // CONF-04: BOTH execute return bytes asserted for the execute/execute
-        // ownership pair, not just the state outcome.
+        // ownership pair, not just the state outcome. HYBRID3 §4.2: after a
+        // completed apply the mediated repeat apply fails at the LOCAL
+        // fresh-nomination requirement (NoPendingTransfer) — the execute
+        // lane is not closed by retirement; a stale canonical future_admin
+        // cannot authorize it.
         (bool dPeek, bytes memory dPeekRet) = _callFrom(
             address(d.dao),
             address(d.r),
@@ -1073,7 +1089,8 @@ contract GaugeControllerAdminTest is RouterHarness {
             )
         );
         require(
-            !dPeek && _isError(dPeekRet, GaugeControllerAdmin.Retired.selector, ""), "post-apply execute return witness"
+            !dPeek && _isError(dPeekRet, GaugeControllerAdmin.NoPendingTransfer.selector, ""),
+            "post-apply execute return witness"
         );
         // ordering: within the apply execute, Applied precedes its Executed
         int256 appliedAt = -1;
@@ -1085,8 +1102,18 @@ contract GaugeControllerAdminTest is RouterHarness {
         }
         require(appliedAt >= 0 && lastExecutedAt > appliedAt, "Applied before its Executed");
 
-        // Negative: no raw-selector bypass — after retirement an execute
-        // commit payload fails at Retired, not by silently touching C.
+        // No raw-selector bypass post-retirement + full mediation proof.
+        _osssPostRetirement(d);
+    }
+
+    /// @dev Split-out tail of test_OwnershipSelectorsShareState (stack
+    /// relief): the ownership payload stays MEDIATED after retirement —
+    /// never forwarded unmediated, Executed never fires for a rejected
+    /// ownership payload, and D's commit lane remains OPEN (H3-R01 table):
+    /// the failure originates at canonical C with C's own bytes, not at a
+    /// router-lifecycle gate.
+    function _osssPostRetirement(Fixture memory d) internal {
+        uint256 commitsBefore = d.c.commitCalls();
         (bool rok, bytes memory rret) = _callFrom(
             address(d.dao),
             address(d.r),
@@ -1095,7 +1122,24 @@ contract GaugeControllerAdminTest is RouterHarness {
                 abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, actor("late"))
             )
         );
-        require(!rok && _isError(rret, GaugeControllerAdmin.Retired.selector, ""), "no raw bypass post-retire");
+        require(!rok, "post-retirement mediated commit accepted while C rejects");
+        require(_isError(rret, RouterControllerMock.MockNotAdmin.selector, ""), "no raw bypass post-retire: C rejects");
+        require(d.c.commitCalls() == commitsBefore, "rejected mediated commit wrote nothing at C");
+        require(d.r.pendingControllerAdmin() == address(0), "rejected mediated commit wrote no local nominee");
+        rv.recordLogs();
+        (bool rok2,) = _callFrom(
+            address(d.dao),
+            address(d.r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector,
+                abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, actor("late2"))
+            )
+        );
+        require(!rok2, "repeat rejection");
+        require(
+            _countTopic(rv.getRecordedLogs(), address(d.r), keccak256("Executed(bytes4,bytes32,bytes32)")) == 0,
+            "rejected ownership payload never emits Executed (still mediated)"
+        );
     }
 
     // ------------------------------------------------------------------
@@ -1246,7 +1290,19 @@ contract GaugeControllerAdminTest is RouterHarness {
     // O14
     // ------------------------------------------------------------------
 
-    function test_CommitApplyPostconditionsRollback() public {
+    /// @notice HYBRID3 §8.3 rewrite of test_CommitApplyPostconditionsRollback.
+    /// The SYNTHETIC missing-write postchecks are retired with the guards
+    /// themselves (H3-R04: for this pinned deterministic C, commit writes
+    /// future_admin and apply writes admin without an intervening mutating
+    /// callback — the commit-side future_admin readback and the apply-side
+    /// admin readback were redundant duplicate postchecks, and their
+    /// lying-C mock modes modelled a dependency fault the fixed controller
+    /// cannot produce; they were never claims of a live exploit). What this
+    /// identity keeps is the load-bearing law: a fresh, MATCHED local
+    /// nomination is required before apply; a valid replacement commit works;
+    /// and every RAW commit/apply failure reverts the whole transaction —
+    /// local state, C state and logs together.
+    function test_H3_NominationAndRawFailureRollback() public {
         // Positive: ordinary commit succeeds — low-level ok asserted FIRST
         // at the named label, then C.future/local pending; apply control.
         Fixture memory f = _seatedFixture();
@@ -1295,19 +1351,37 @@ contract GaugeControllerAdminTest is RouterHarness {
             "commit revert"
         );
 
-        // Negative: C lies about future — PendingAdminMismatch(expected,actual)
+        // Valid replacement: a second commit replaces the nominee locally AND
+        // canonically, with no premature authority change (H3-R03: nominee
+        // replacement uses another valid successor; there is no zero-commit
+        // cancellation).
         Fixture memory h = _seatedFixture();
-        address liar = actor("lying-future");
-        h.c.setCommitMode(2, liar);
-        _o14Seed(h);
-        _o14NegFull(
-            h,
-            abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, actor("s3")),
-            abi.encodeWithSelector(GaugeControllerAdmin.PendingAdminMismatch.selector, actor("s3"), liar),
-            "lying commit"
+        address r1 = address(new RouterSuccessorMock());
+        address r2 = address(new RouterSuccessorMock());
+        vm.prank(address(h.dao));
+        h.r.commit_transfer_ownership(r1);
+        (bool cok2, bytes memory cret2) = _callFrom(
+            address(h.dao),
+            address(h.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, r2)
         );
-        require(h.r.pendingControllerAdmin() == address(0), "lying commit rolled back");
-        require(!h.r.retired() && h.c.admin() == address(h.r), "lying commit state intact");
+        require(cok2 && cret2.length == 0, "replacement commit accepted");
+        require(h.r.pendingControllerAdmin() == r2 && h.c.future_admin() == r2, "replacement commits fresh nominee");
+        require(h.c.admin() == address(h.r) && !h.r.retired(), "replacement moves no authority early");
+        // An invalid replacement must not erase the existing valid nominee.
+        (bool bok, bytes memory bret) = _callFrom(
+            address(h.dao),
+            address(h.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, address(0))
+        );
+        require(
+            !bok && _isError(bret, GaugeControllerAdmin.InvalidSuccessor.selector, abi.encode(address(0))),
+            "zero nominee rejected"
+        );
+        require(
+            h.r.pendingControllerAdmin() == r2 && h.c.future_admin() == r2,
+            "invalid commit left the valid nominee intact"
+        );
 
         // Negative: C apply reverts after a good commit — retirement and
         // nomination roll back together.
@@ -1326,24 +1400,13 @@ contract GaugeControllerAdminTest is RouterHarness {
         require(!i.r.retired() && i.r.pendingControllerAdmin() == s4, "apply rollback keeps nomination");
         require(i.c.admin() == address(i.r), "apply rollback keeps admin");
 
-        // Negative: C lies on apply (admin := wrong) — ControllerAdminMismatch.
-        Fixture memory j = _seatedFixture();
-        address s5 = address(new RouterSuccessorMock());
-        vm.prank(address(j.dao));
-        j.r.commit_transfer_ownership(s5);
-        address clobber = actor("wrong-admin");
-        j.c.setApplyMode(2, clobber);
-        _o14Seed(j);
-        _o14NegFull(
-            j,
-            abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector),
-            abi.encodeWithSelector(GaugeControllerAdmin.ControllerAdminMismatch.selector, s5, clobber),
-            "lying apply"
-        );
-        require(!j.r.retired() && j.r.pendingControllerAdmin() == s5, "lying apply rolled back");
-        require(j.c.admin() == address(j.r), "lying apply admin rolled back");
+        // (The former "C lies on apply" cell exercised the RETIRED deterministic
+        // apply-side admin postcheck; its expectation moved to the
+        // whole-state rollback discipline of the apply-revert cell above.)
 
-        // Negative: artificial local/raw pending mismatch (mock-only).
+        // Negative: artificial local/raw pending mismatch (mock-only). This
+        // is the RETAINED pre-apply equality: it binds the selected local
+        // lifecycle, and the rejection is honestly attributed to R.
         Fixture memory k = _seatedFixture();
         address s6 = address(new RouterSuccessorMock());
         vm.prank(address(k.dao));
@@ -1503,9 +1566,11 @@ contract GaugeControllerAdminTest is RouterHarness {
         _revertMatches(ret, wantErr, string.concat(tag, " exact error"));
         require(rv.getRecordedLogs().length == 0, string.concat(tag, " zero log delta from any emitter"));
         _assertO14Eq(pre, _o14Snap(fx), string.concat(tag, " full-state equality"));
-        require(rv.load(address(fx.r), bytes32(uint256(2))) == bytes32(uint256(1)), string.concat(tag, " lock idle"));
-        // Actual successful post-failure mutator: the shared lock must be
-        // reusable for a committed state transition, not merely unreadable.
+        // HYBRID3 H3-R05: the router-local lock is retired (its only external
+        // execution target is the immutable nonproxy canonical C); the slot-2
+        // word is unassigned and stays zero. What stays load-bearing: an
+        // actual SUCCESSFUL post-failure mutator commits normally afterwards.
+        require(rv.load(address(fx.r), bytes32(uint256(2))) == bytes32(0), string.concat(tag, " slot 2 unassigned"));
         rv.recordLogs();
         _grant(fx, actor("o14-post"), true);
         require(fx.r.isAdder(actor("o14-post")), string.concat(tag, " post-failure mutator committed"));
@@ -1625,41 +1690,80 @@ contract GaugeControllerAdminTest is RouterHarness {
         require(f.c.get_gauge_weight(actor("g-stay")) == 9, "HANDBACK_DIRECT_D_RESTORED direct weight");
         require(f.c.gauge_types(actor("g-stay")) == 0, "HANDBACK_DIRECT_D_RESTORED membership kept");
 
-        // R permanently inert for ALL mutations even for D.
-        (bool o1,) = _callFrom(
+        _o15Table(f);
+    }
+
+    /// @dev Split-out §4 table matrix for O15 (stack relief).
+    function _o15Table(Fixture memory f) private {
+        // HYBRID3 §4 state/caller table rows.
+        // "every router mutation permanently disabled" law:
+        // grant(true) closed by Retired; revoke cleanup open; D's execute/
+        // commit/apply/add lanes OPEN (displaced rejections come from C's
+        // own checks; the apply-without-commit failure is R-local).
+        (bool o1, bytes memory e1) = _callFrom(
             address(f.dao), address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, actor("z"), true)
         );
-        (bool o2,) = _callFrom(
+        require(!o1 && _isError(e1, GaugeControllerAdmin.Retired.selector, ""), "TABLE positive grant closed");
+        (bool o6, bytes memory e6) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, actor("lane"), false)
+        );
+        require(o6, "TABLE revoke cleanup allowed");
+        e6;
+        (bool o2, bytes memory eret) = _callFrom(
             address(f.dao),
             address(f.r),
             abi.encodeWithSelector(
                 GaugeControllerAdmin.execute.selector,
-                abi.encodeWithSignature("mark(address,uint256)", address(0), uint256(0))
+                abi.encodeWithSignature("mark(address,uint256)", address(0), uint256(99))
             )
         );
-        (bool o3,) = _callFrom(
+        require(o2 && f.c.markCalls() == 1, "TABLE execute non-ownership forwards to public C");
+        eret;
+        (bool o3, bytes memory e3) = _callFrom(
             address(f.dao),
             address(f.r),
             abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, actor("z2"))
         );
-        (bool o4,) = _callFrom(
+        require(
+            !o3 && _isError(e3, RouterControllerMock.MockNotAdmin.selector, ""),
+            "TABLE commit forwarded; C rejects displacement"
+        );
+        (bool o4, bytes memory e4) = _callFrom(
             address(f.dao), address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
         );
-        (bool o5,) = _callFrom(
+        require(
+            !o4 && _isError(e4, GaugeControllerAdmin.NoPendingTransfer.selector, ""), "TABLE apply needs fresh commit"
+        );
+        (bool o5, bytes memory e5) = _callFrom(
             address(f.dao),
             address(f.r),
             abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-late"), int128(0), uint256(0))
         );
         require(
-            o1 == false && o2 == false && o3 == false && o4 == false && o5 == false, "retired router still mutating"
+            !o5 && _isError(e5, RouterControllerMock.MockNotAdmin.selector, ""),
+            "TABLE D add lane open; C rejects displacement"
         );
+        require(!f.c.registered(actor("g-late")), "rejections caused no C effects");
     }
 
     // ------------------------------------------------------------------
     // O16
     // ------------------------------------------------------------------
 
-    function test_SuccessorAndPermanentRetirement() public {
+    /// @notice HYBRID3 §8.3 rewrite of test_SuccessorAndPermanentRetirement:
+    /// retirement means DELEGATED-ADMISSION CLOSURE, never DAO muteness.
+    /// Binds the §4 state/caller table on a retired router: canonical reads
+    /// public; positive grants Retired forever; revoke stays open (cleanup,
+    /// no C call); a granted non-D adder stays Retired even with its stored
+    /// flag true and (via the hostile-mock reseat, a NEGATIVE control for
+    /// the table row only) even at C.admin()==R — the positive reseating
+    /// proof is the separate genuine-two-step identity
+    /// test_H3_RetiredRouterCanonicalReseatAndOnwardHandback; D's add/
+    /// execute/commit/apply lanes remain OPEN, with any displaced rejection
+    /// originating at canonical C's own checks; no revival API exists.
+    function test_H3_RetiredDelegationKeepsDaoHandback() public {
         Fixture memory f = _seatedFixture();
         _grant(f, address(f.adder), true);
         RouterSuccessorMock s = new RouterSuccessorMock();
@@ -1668,48 +1772,12 @@ contract GaugeControllerAdminTest is RouterHarness {
         require(f.c.admin() == address(s), "successor receives C.admin");
         require(f.r.pendingControllerAdmin() == address(0), "pending cleared");
         require(f.r.retired(), "retirement latched");
-        // Negative: intentionally reseat the retired router in the DISPOSABLE
-        // mock only (hostile-C modelling), then the D add still fails.
-        f.c.forceAdmin(address(f.r));
-        require(f.c.admin() == address(f.r), "mock reseat done");
-        (bool mro, bytes memory mrret) = _callFrom(
-            address(f.dao),
-            address(f.r),
-            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-reseat"), int128(0), uint256(0))
-        );
-        require(!mro, "RETIRED_RESEAT_ADD_REJECT");
-        require(_isError(mrret, GaugeControllerAdmin.Retired.selector, ""), "RETIRED_RESEAT_ADD_REJECT exact");
-        require(!f.c.registered(actor("g-reseat")), "RETIRED_RESEAT_ADD_REJECT no C effect");
+        assertTrue(f.r.isAdder(address(f.adder)), "stored flag is history, not capability");
 
-        // stored adder flags confer no authority post-retirement
-        (bool ao, bytes memory aret) = _callFrom(
-            address(f.adder),
-            address(f.r),
-            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-post"), int128(0), uint256(0))
-        );
-        require(!ao && _isError(aret, GaugeControllerAdmin.Retired.selector, ""), "stale flag is not capability");
-        // views survive
-        (bool vOk,) = _static(address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.n_gauge_types.selector));
-        require(vOk, "views survive retirement");
-
-        // Negative: every R mutator blocked.
-        (bool q1,) = _callFrom(
-            address(f.dao), address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, actor("q"), true)
-        );
-        (bool q2,) = _callFrom(
-            address(f.dao),
-            address(f.r),
-            abi.encodeWithSelector(GaugeControllerAdmin.execute.selector, abi.encodeWithSignature("n_gauge_types()"))
-        );
-        (bool q3,) = _callFrom(
-            address(f.dao),
-            address(f.r),
-            abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, actor("q2"))
-        );
-        (bool q4,) = _callFrom(
-            address(f.dao), address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
-        );
-        require(!q1 && !q2 && !q3 && !q4, "mutator survives retirement");
+        // Delegated closure at the displaced position and lifecycle gates.
+        _o16DelegatedClosure(f);
+        // DAO reachability matrix (helper keeps the stack shallow).
+        _o16DaoLanes(f);
 
         // no revival setter anywhere on R
         (bool rv1,) = _call(address(f.r), abi.encodeWithSignature("unretire()"));
@@ -1718,129 +1786,85 @@ contract GaugeControllerAdminTest is RouterHarness {
         require(!rv1 && !rv2 && !rv3, "revival setter callable");
     }
 
+    /// @dev O16 half 1: at the hostile-mock canonical reseat (NEGATIVE
+    /// control for the table row; forceAdmin is never a positive reseating
+    /// proof), the stale delegated grant stays closed while D's own add
+    /// lane is OPEN and ACCEPTED by C at its own admin position.
+    function _o16DelegatedClosure(Fixture memory f) private {
+        f.c.forceAdmin(address(f.r));
+        require(f.c.admin() == address(f.r), "mock reseat done");
+        (bool mro, bytes memory mrret) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-reseat"), int128(1), uint256(21))
+        );
+        require(mro && mrret.length == 0, "RETIRED_RESEAT_D_ADD_OPEN");
+        require(
+            f.c.registered(actor("g-reseat")) && f.c.get_gauge_weight(actor("g-reseat")) == 21,
+            "D add forwarded exactly at the reseat (never mute to D)"
+        );
+        (bool ao, bytes memory aret) = _callFrom(
+            address(f.adder),
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-post"), int128(0), uint256(0))
+        );
+        require(
+            !ao && _isError(aret, GaugeControllerAdmin.Retired.selector, ""),
+            "RETIRED_RESEAT_ADD_REJECT: stale flag is not capability, even at C.admin==R"
+        );
+        require(!f.c.registered(actor("g-post")), "RETIRED_RESEAT_ADD_REJECT no C effect");
+    }
+
+    /// @dev O16 half 2: positive grants closed forever, revoke cleanup
+    /// open, D's execute lane forwards, and the typed commit/apply state
+    /// machine completes a second onward handback from retirement.
+    function _o16DaoLanes(Fixture memory f) private {
+        (bool q1, bytes memory qe1) = _callFrom(
+            address(f.dao), address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, actor("q"), true)
+        );
+        require(!q1 && _isError(qe1, GaugeControllerAdmin.Retired.selector, ""), "no reactivation via positive grant");
+        (bool q0,) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, address(f.adder), false)
+        );
+        require(q0 && !f.r.isAdder(address(f.adder)), "revoke cleanup allowed post-retirement");
+        (bool q2,) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.execute.selector, abi.encodeWithSignature("n_gauge_types()"))
+        );
+        require(q2, "DAO execute lane open");
+        address s2 = address(new RouterSuccessorMock());
+        (bool q3, bytes memory qe3) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, s2)
+        );
+        require(q3 && f.r.pendingControllerAdmin() == s2 && f.c.future_admin() == s2, "typed commit lane open");
+        qe3;
+        (bool q4, bytes memory qe4) = _callFrom(
+            address(f.dao), address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
+        );
+        require(q4 && f.c.admin() == s2, "onward handback completes from retirement");
+        qe4;
+        // views survive
+        (bool vOk,) = _static(address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.n_gauge_types.selector));
+        require(vOk, "views survive retirement");
+    }
+
     // ------------------------------------------------------------------
     // O17
     // ------------------------------------------------------------------
 
-    function test_SharedLockRejectsAuthorizedReentry() public {
-        // Positive: authorized callback (caught) succeeds and the lock is
-        // reusable afterwards; the NAMED lock assertion covers every mutator
-        // lane using a NONRETIRING execute call so retirement cannot mask it.
-        Fixture memory f = _seatedFixture();
-        f.c.setHook(address(f.dao), abi.encodeWithSelector(f.dao.onControllerHook.selector), true, 4);
-        f.dao.setPlan(abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, actor("re-grant"), true), false);
-        (bool outerOk,) = _callFrom(
-            address(f.dao),
-            address(f.r),
-            abi.encodeWithSelector(
-                GaugeControllerAdmin.execute.selector,
-                abi.encodeWithSignature("mark(address,uint256)", address(0), uint256(0))
-            )
-        );
-        require(outerOk, "caught callback outer failed");
-        require(f.dao.lastInnerAttempted(), "callback reentry attempted");
-        require(!f.dao.lastInnerOk(), "LOCK_AUTHORIZED_CALLBACK_REJECT");
-        require(
-            _isError(f.dao.lastInnerData(), GaugeControllerAdmin.ReentrantCall.selector, ""),
-            "LOCK_AUTHORIZED_CALLBACK_REJECT exact"
-        );
-        // lock reusable after outer success
-        _grant(f, actor("after-lock"), true);
-        assertTrue(f.r.isAdder(actor("after-lock")), "lock reusable");
-
-        // Reentry into EVERY mutator during a nonretiring external call.
-        bytes[] memory mutators = new bytes[](5);
-        mutators[0] = abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, actor("m0"), true);
-        mutators[1] =
-            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("m1"), int128(0), uint256(0));
-        mutators[2] = abi.encodeWithSelector(
-            GaugeControllerAdmin.execute.selector,
-            abi.encodeWithSignature("mark(address,uint256)", address(0), uint256(0))
-        );
-        mutators[3] = abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, actor("m3"));
-        mutators[4] = abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector);
-        for (uint256 i = 0; i < mutators.length; ++i) {
-            Fixture memory g = _seatedFixture();
-            // grant the adder so the add lane can be attempted through the
-            // adder shim too; dao-shim lane covers the admin mutators.
-            _grant(g, address(g.adder), true);
-            RouterDaoShim shim = g.dao;
-            g.c.setHook(address(shim), abi.encodeWithSelector(shim.onControllerHook.selector), true, 4);
-            shim.setPlan(mutators[i], false);
-            (bool ok,) = _callFrom(
-                address(shim),
-                address(g.r),
-                abi.encodeWithSelector(
-                    GaugeControllerAdmin.execute.selector,
-                    abi.encodeWithSignature("mark(address,uint256)", address(0), uint256(i))
-                )
-            );
-            require(ok, "outer execute with caught reentry failed");
-            require(!shim.lastInnerOk(), "LOCK_AUTHORIZED_CALLBACK_REJECT mutator");
-            require(
-                _isError(shim.lastInnerData(), GaugeControllerAdmin.ReentrantCall.selector, ""),
-                "LOCK_AUTHORIZED_CALLBACK_REJECT mutator exact"
-            );
-        }
-
-        // Adder-authorized reentry lane (auth is isAdder, not onlyDao).
-        Fixture memory e = _seatedFixture();
-        _grant(e, address(e.adder), true);
-        e.c.setHook(address(e.adder), abi.encodeWithSelector(e.adder.onControllerHook.selector), true, 4);
-        e.adder
-            .setPlan(
-                abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("re-add"), int128(0), uint256(0)),
-                false
-            );
-        (bool eok,) = _callFrom(
-            address(e.dao),
-            address(e.r),
-            abi.encodeWithSelector(
-                GaugeControllerAdmin.execute.selector,
-                abi.encodeWithSignature("mark(address,uint256)", address(0), uint256(0))
-            )
-        );
-        require(eok && !e.adder.lastInnerOk(), "adder reentry not attempted");
-        require(
-            _isError(e.adder.lastInnerData(), GaugeControllerAdmin.ReentrantCall.selector, ""),
-            "LOCK_AUTHORIZED_CALLBACK_REJECT adder lane"
-        );
-
-        // During the FINALIZING apply the reentrant view sees Retired (check
-        // priority), not ReentrantCall.
-        Fixture memory r = _seatedFixture();
-        address succ = address(new RouterSuccessorMock());
-        vm.prank(address(r.dao));
-        r.r.commit_transfer_ownership(succ);
-        r.c.setHook(address(r.dao), abi.encodeWithSelector(r.dao.onControllerHook.selector), true, 2);
-        r.dao.setPlan(abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, actor("late"), true), false);
-        (bool apOk,) = _callFrom(
-            address(r.dao), address(r.r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
-        );
-        require(apOk, "apply with caught reentry failed");
-        require(
-            _isError(r.dao.lastInnerData(), GaugeControllerAdmin.Retired.selector, ""),
-            "finalizing apply reentry must see Retired"
-        );
-
-        // Uncaught callback failure rolls the whole transaction back.
-        Fixture memory u = _seatedFixture();
-        u.c.setHook(address(u.dao), abi.encodeWithSelector(u.dao.onControllerHook.selector), false, 4);
-        u.dao.setPlan(abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, actor("doomed"), true), true);
-        uint256 marksBefore = u.c.markCalls();
-        (bool uok, bytes memory uret) = _callFrom(
-            address(u.dao),
-            address(u.r),
-            abi.encodeWithSelector(
-                GaugeControllerAdmin.execute.selector,
-                abi.encodeWithSignature("mark(address,uint256)", address(0), uint256(0))
-            )
-        );
-        require(!uok, "uncaught callback must revert the whole call");
-        require(_isError(uret, GaugeControllerAdmin.ReentrantCall.selector, ""), "uncaught bubbles ReentrantCall");
-        require(u.c.markCalls() == marksBefore, "uncaught callback rolled back");
-        require(!u.r.isAdder(actor("doomed")), "reentrant grant rolled back");
-    }
+    // HYBRID3 §8.2: test_SharedLockRejectsAuthorizedReentry is RETIRED by
+    // binding disposition — the router reentrancy lock and the
+    // noncanonical-controller callback fault domain it guarded are removed
+    // (H3-R05); its authorized-callback witness is a synthetic cell for a
+    // callback the admitted immutable nonproxy dependency cannot make. The
+    // CORE reentrancy witnesses are retained in the settlement suite.
+    // Slot 2 of the router is now unassigned storage (witnessed via the
+    // full-state snapshots of test_H3_NominationAndRawFailureRollback).
 
     // ------------------------------------------------------------------
     // O18
@@ -2063,87 +2087,97 @@ contract GaugeControllerAdminTest is RouterHarness {
     // O19
     // ------------------------------------------------------------------
 
-    function test_UnseatedAndDisplacedControllerRejects() public {
-        // Reads and pre-seat grants work.
+    /// @notice HYBRID3 §8.3 rewrite of test_UnseatedAndDisplacedController
+    /// Rejects: the ROUTER-LOCAL incumbency precheck is retired (H3-R04).
+    /// Canonical C already gates its own admin mutators, so unseated and
+    /// displaced forwards now reach C and revert with C's OWN bytes
+    /// (MockNotAdmin), never a router-local NotControllerAdmin. A pre-seat
+    /// or displaced D call to a PUBLIC C function can SUCCEED — neither
+    /// unseatedness nor retirement is a general ban on D invoking public
+    /// controller operations. Pre-apply without a fresh LOCAL nomination
+    /// still fails earlier, at R, and is attributed honestly as NoPending
+    /// Transfer. Grants stay local; there are no fee/state effects from any
+    /// rejected forward.
+    function test_H3_ControllerEnforcesIncumbency() public {
+        // Reads and pre-seat grants work (local state, no incumbency needed).
         Fixture memory f = _freshFixture();
         _grant(f, actor("pre-seat"), true);
-        assertTrue(f.r.isAdder(actor("pre-seat")), "INCUMBENT_REQUIRED pre-seat grant");
+        assertTrue(f.r.isAdder(actor("pre-seat")), "INCUMBENT pre-seat grant");
         (bool vOk,) = _static(address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.n_gauge_types.selector));
-        require(vOk, "INCUMBENT_REQUIRED pre-seat read");
+        require(vOk, "INCUMBENT pre-seat read");
 
-        // Unseated: authorized add/execute/commit/apply all fail at R's own
-        // guard, never at raw C (addAttempts/commitCalls stay zero).
-        _rejectAllFour(f, address(f.dao), "unseated");
+        // Unseated (C.admin == D, R not admin): add and commit are forwarded
+        // and rejected BY C with C's own revert bytes.
+        _cRejectsAdminMutators(f, "unseated");
         require(
-            f.c.addAttempts() == 0 && f.c.markCalls() == 0 && f.c.commitCalls() == 0 && f.c.applyCalls() == 0,
-            "INCUMBENT_REQUIRED guards never reached C"
+            f.c.addAttempts() == 0 && f.c.commitCalls() == 0 && f.c.applyCalls() == 0,
+            "INCUMBENT rejected forwards created no C effects"
         );
-        require(!f.c.registered(actor("g-un")), "no membership from guarded add");
+        require(!f.c.registered(actor("g-un")), "no membership from a rejected forward");
+        // PUBLIC C operations remain available to a D-driven forward even
+        // while R is unseated (mark takes no admin gate).
+        (bool mok,) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector,
+                abi.encodeWithSignature("mark(address,uint256)", actor("m"), uint256(7))
+            )
+        );
+        require(mok && f.c.markCalls() == 1, "INCUMBENT public C call succeeds unseated");
+        // Pre-apply without a fresh local nomination fails EARLIER, at R.
+        (bool aok, bytes memory aret) = _callFrom(
+            address(f.dao), address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
+        );
+        require(
+            !aok && _isError(aret, GaugeControllerAdmin.NoPendingTransfer.selector, ""),
+            "INCUMBENT local precheck applies early"
+        );
 
         // Correctly seated: add/execute/ownership all work.
         _seatRaw(f);
         vm.prank(address(f.dao));
         f.r.add_gauge(actor("g-seated"), int128(0), uint256(4));
         assertTrue(f.c.registered(actor("g-seated")), "seated add works");
-        (bool eok,) = _callFrom(
-            address(f.dao),
-            address(f.r),
-            abi.encodeWithSelector(
-                GaugeControllerAdmin.execute.selector,
-                abi.encodeWithSignature("mark(address,uint256)", address(0), uint256(0))
-            )
-        );
-        require(eok, "seated execute works");
 
-        // Displaced incumbent (hostile mock only): same guard fires.
+        // Displaced incumbent (hostile mock only): same C-side rejection.
         address displaced = actor("new-admin");
         f.c.forceAdmin(displaced);
-        _rejectAllFour(f, displaced, "displaced");
+        _cRejectsAdminMutators(f, "displaced");
+        // ...and a granted non-D adder is closed by retirement only, never
+        // by an incumbency precheck: unretired + displaced, its add reaches
+        // C and dies there with C's bytes.
+        _grant(f, address(f.adder), true);
+        (bool go, bytes memory gret) = _callFrom(
+            address(f.adder),
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-disp"), int128(0), uint256(0))
+        );
+        require(
+            !go && _isError(gret, RouterControllerMock.MockNotAdmin.selector, ""),
+            "granted add forwarded; C rejects displacement"
+        );
+        require(!f.c.registered(actor("g-disp")), "displaced forward no C effect");
     }
 
-    /// @dev add/execute/commit/apply must all revert NotControllerAdmin(actual).
-    function _rejectAllFour(Fixture memory f, address actual, string memory tag) internal {
+    /// @dev add and commit must be FORWARDED and rejected by C itself with
+    /// C's exact MockNotAdmin bytes — no router-local NotControllerAdmin and
+    /// no pre-read of C.admin by R (the selector is not even callable any
+    /// more: R's canonical read interface has no admin() member).
+    function _cRejectsAdminMutators(Fixture memory f, string memory tag) internal {
         (bool a1, bytes memory d1) = _callFrom(
             address(f.dao),
             address(f.r),
             abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-un"), int128(0), uint256(0))
         );
-        require(!a1, "INCUMBENT_REQUIRED");
-        require(
-            _isError(d1, GaugeControllerAdmin.NotControllerAdmin.selector, abi.encode(actual)), "INCUMBENT_REQUIRED add"
-        );
-        (bool a2, bytes memory d2) = _callFrom(
-            address(f.dao),
-            address(f.r),
-            abi.encodeWithSelector(
-                GaugeControllerAdmin.execute.selector,
-                abi.encodeWithSignature("mark(address,uint256)", address(0), uint256(0))
-            )
-        );
-        require(!a2, "INCUMBENT_REQUIRED execute");
-        require(
-            _isError(d2, GaugeControllerAdmin.NotControllerAdmin.selector, abi.encode(actual)),
-            "INCUMBENT_REQUIRED execute"
-        );
+        require(!a1 && _isError(d1, RouterControllerMock.MockNotAdmin.selector, ""), tag);
         (bool a3, bytes memory d3) = _callFrom(
             address(f.dao),
             address(f.r),
             abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, actor("s"))
         );
-        require(!a3, "INCUMBENT_REQUIRED commit");
-        require(
-            _isError(d3, GaugeControllerAdmin.NotControllerAdmin.selector, abi.encode(actual)),
-            "INCUMBENT_REQUIRED commit"
-        );
-        (bool a4, bytes memory d4) = _callFrom(
-            address(f.dao), address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
-        );
-        require(!a4, "INCUMBENT_REQUIRED apply");
-        require(
-            _isError(d4, GaugeControllerAdmin.NotControllerAdmin.selector, abi.encode(actual)),
-            "INCUMBENT_REQUIRED apply"
-        );
-        tag;
+        require(!a3 && _isError(d3, RouterControllerMock.MockNotAdmin.selector, ""), tag);
+        require(f.r.pendingControllerAdmin() == address(0), "rejected commit wrote no local nominee");
     }
 
     // ------------------------------------------------------------------
@@ -2235,6 +2269,312 @@ contract GaugeControllerAdminTest is RouterHarness {
         vm.prank(a1);
         f.adder.addViaRouter(actor("g-restored"), int128(0), uint256(8));
         require(f.c.get_gauge_weight(actor("g-restored")) == 8, "REVOCATION_PRESERVES_MEMBERSHIP regrant");
+    }
+
+    // ------------------------------------------------------------------
+    // HYBRID3 births (§8.4)
+    // ------------------------------------------------------------------
+
+    /// @dev Genuine canonical reseating: the DAO executor D re-installs R as
+    /// C admin through C's OWN two-step ownership state machine (D is the
+    /// incumbent at that moment and calls C directly). forceAdmin/storage
+    /// writes are NEVER an acceptable positive reseating proof (H3-R02).
+    function _reseatCanonical(Fixture memory f) internal {
+        require(f.c.admin() == address(f.dao), "reseat requires D incumbent");
+        vm.startPrank(address(f.dao));
+        f.c.commit_transfer_ownership(address(f.r));
+        f.c.apply_transfer_ownership();
+        vm.stopPrank();
+        require(f.c.admin() == address(f.r), "canonical two-step reseat completed");
+    }
+
+    /// @notice H3 §8.4 birth: canonical two-step reseat after a completed
+    /// router-mediated handback — with NO forced admin. Old adders and every
+    /// stale positive grant stay blocked forever (even though their stored
+    /// flags remain true and C.admin()==R again), while D's add/type/weight
+    /// administration and a SECOND onward handback succeed: this router is
+    /// never mute to its immutable D while canonical C admin (H3-R01/R02).
+    function test_H3_RetiredRouterCanonicalReseatAndOnwardHandback() public {
+        Fixture memory f = _seatedFixture(); // genuine D→C two-step seating
+        _grant(f, address(f.adder), true);
+        address eoaGranted = actor("eoa-granted");
+        _grant(f, eoaGranted, true);
+        // Pre-retirement delegations work.
+        (bool preAdd,) = _callFrom(
+            eoaGranted,
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-pre"), int128(0), uint256(1))
+        );
+        require(preAdd && f.c.registered(actor("g-pre")), "delegated add works pre-retirement");
+
+        // D directs the handback to itself through R (mediated two-step).
+        _handback(f, address(f.dao));
+        require(f.c.admin() == address(f.dao) && f.r.retired(), "handback completed");
+
+        // Old adders cannot add while displaced...
+        (bool o1, bytes memory e1) = _callFrom(
+            eoaGranted,
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-old-1"), int128(0), uint256(0))
+        );
+        require(!o1 && _isError(e1, GaugeControllerAdmin.Retired.selector, ""), "stale grant blocked before reseat");
+
+        // ...CANONICAL RESEAT through C's own two-step (no forceAdmin).
+        _reseatCanonical(f);
+        require(f.r.retired(), "retirement latched forever");
+
+        // The table row that matters at C.admin()==R: stored flag true, C
+        // admin is R, and the delegated lane is STILL closed forever.
+        assertTrue(f.r.isAdder(eoaGranted), "stored flag survives as history");
+        (bool o2, bytes memory e2) = _callFrom(
+            address(f.adder),
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-old-2"), int128(0), uint256(0))
+        );
+        require(
+            !o2 && _isError(e2, GaugeControllerAdmin.Retired.selector, ""),
+            "RETIRED_RESEAT_ADD_REJECT at genuine C.admin==R"
+        );
+        (bool o3, bytes memory e3) = _callFrom(
+            eoaGranted,
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-old-3"), int128(0), uint256(0))
+        );
+        require(
+            !o3 && _isError(e3, GaugeControllerAdmin.Retired.selector, ""), "EOA stale grant blocked at genuine reseat"
+        );
+        require(
+            !f.c.registered(actor("g-old-1")) && !f.c.registered(actor("g-old-2")) && !f.c.registered(actor("g-old-3")),
+            "no old-adder C effects"
+        );
+        (bool o4, bytes memory e4) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, actor("new"), true)
+        );
+        require(!o4 && _isError(e4, GaugeControllerAdmin.Retired.selector, ""), "no reactivation via positive grant");
+        // Revoke-only cleanup stays available and touches no C.
+        (bool o5,) = _callFrom(
+            address(f.dao), address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, eoaGranted, false)
+        );
+        require(o5 && !f.r.isAdder(eoaGranted), "revoke cleanup allowed post-retirement");
+
+        // D's independent administration and the second onward handback.
+        _reseatDaoAdministrationProof(f);
+    }
+
+    /// @dev Split-out tail of the reseat birth (stack relief): D add/type/
+    /// weight remain fully operable through the retired router at a genuine
+    /// C.admin()==R, and a FRESH onward handback through the same strict
+    /// state machine completes while the delegated lane stays closed.
+    function _reseatDaoAdministrationProof(Fixture memory f) internal {
+        rv.recordLogs();
+        (bool aok, bytes memory aret) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-dao-new"), int128(1), uint256(42))
+        );
+        require(aok && aret.length == 0, "D add forwards at genuine reseat");
+        require(
+            f.c.registered(actor("g-dao-new")) && f.c.get_gauge_weight(actor("g-dao-new")) == 42,
+            "exact arguments reached C"
+        );
+        RV.Log[] memory aLogs = rv.getRecordedLogs();
+        bytes32[] memory gT = new bytes32[](3);
+        gT[0] = keccak256("GaugeAdded(address,address,int128,uint256)");
+        gT[1] = bytes32(uint256(uint160(address(f.dao))));
+        gT[2] = bytes32(uint256(uint160(actor("g-dao-new"))));
+        require(
+            _countExactLogUnit(aLogs, address(f.r), gT, abi.encode(int128(1), uint256(42))) == 1,
+            "GaugeAdded full payload exact"
+        );
+        (bool tok,) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector, abi.encodeWithSignature("add_type(string)", "d-type")
+            )
+        );
+        require(tok && f.c.n_gauge_types() == 3, "D retains type administration");
+        (bool wok,) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector,
+                abi.encodeWithSignature("change_gauge_weight(address,uint256)", actor("g-dao-new"), uint256(43))
+            )
+        );
+        require(wok && f.c.get_gauge_weight(actor("g-dao-new")) == 43, "D retains weight administration");
+
+        address s2 = address(new RouterSuccessorMock());
+        vm.startPrank(address(f.dao));
+        f.r.commit_transfer_ownership(s2);
+        f.r.apply_transfer_ownership();
+        vm.stopPrank();
+        require(f.c.admin() == address(s2) && f.c.future_admin() == s2, "onward handback completed");
+        (bool o6,) = _callFrom(
+            address(f.adder),
+            address(f.r),
+            abi.encodeWithSelector(GaugeControllerAdmin.add_gauge.selector, actor("g-after2"), int128(0), uint256(0))
+        );
+        require(!o6, "delegated lane closed after second handback");
+    }
+
+    /// @notice H3 §8.4 birth: after retirement the ownership selectors stay
+    /// MEDIATED and OPEN to D through BOTH entry shapes sharing one strict
+    /// local pending state: typed and raw execute commit/apply mixtures work
+    /// before AND after retirement (given operability); a fresh commit is
+    /// required for every apply (stale canonical future_admin cannot
+    /// authorize one); zero/R/C nominations and malformed ownership calldata
+    /// are rejected WITHOUT corrupting the prior valid nominee.
+    function test_H3_RetiredOwnershipSelectorsRemainMediated() public {
+        // Window 1: retirement + rejection discipline at an operable
+        // canonical reseat.
+        Fixture memory f = _romediatedWindow();
+        // Stale canonical future_admin cannot authorize apply: after the
+        // genuine reseat two-step the raw controller's future_admin still
+        // names R while the local nomination is cleared — a fresh commit is
+        // required (§4.2: stale future_admin from seating is not a fresh
+        // nomination, including immediately after reseating).
+        require(
+            f.c.future_admin() == address(f.r) && f.r.pendingControllerAdmin() == address(0),
+            "canonical future stale-fresh"
+        );
+        (bool rep, bytes memory rept) = _callFrom(
+            address(f.dao), address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
+        );
+        require(
+            !rep && _isError(rept, GaugeControllerAdmin.NoPendingTransfer.selector, ""),
+            "no fresh commit: typed apply rejects"
+        );
+        (bool rep2, bytes memory rept2) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector,
+                abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
+            )
+        );
+        require(
+            !rep2 && _isError(rept2, GaugeControllerAdmin.NoPendingTransfer.selector, ""),
+            "no fresh commit: raw-mediated apply rejects"
+        );
+        require(f.c.admin() == address(f.r), "rejections reached no C authority change");
+
+        // Invalid nominations never corrupt the existing valid nominee.
+        address keeper = address(new RouterSuccessorMock());
+        vm.prank(address(f.dao));
+        f.r.commit_transfer_ownership(keeper);
+        uint256 commitsBefore = f.c.commitCalls();
+        uint256 appliesBefore = f.c.applyCalls();
+        address[3] memory bad = [address(0), address(f.r), address(f.c)];
+        for (uint256 i = 0; i < bad.length; ++i) {
+            (bool bok, bytes memory bret) = _callFrom(
+                address(f.dao),
+                address(f.r),
+                abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, bad[i])
+            );
+            require(
+                !bok && _isError(bret, GaugeControllerAdmin.InvalidSuccessor.selector, abi.encode(bad[i])),
+                "invalid successor rejected by R"
+            );
+        }
+        require(f.c.commitCalls() == commitsBefore, "invalid nominations never reached C");
+        require(f.r.pendingControllerAdmin() == keeper && f.c.future_admin() == keeper, "valid nominee intact");
+
+        // Malformed raw ownership calldata is refused at the mediation gate,
+        // never forwarded unmediated, and never corrupts the nominee.
+        _romediatedJunk(f, keeper, commitsBefore, appliesBefore);
+
+        // The kept nominee still completes through the RAW apply mediation.
+        (bool ap2, bytes memory ap2r) = _callFrom(
+            address(f.dao),
+            address(f.r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector,
+                abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
+            )
+        );
+        require(ap2 && f.c.admin() == keeper, "final apply after kept nominee");
+        ap2r;
+
+        // Window 2: post-retirement MIXTURE — raw execute commit then typed
+        // apply share one strict local pending state.
+        Fixture memory g = _romediatedWindow();
+        address s2 = address(new RouterSuccessorMock());
+        (bool ck, bytes memory ckRet) = _callFrom(
+            address(g.dao),
+            address(g.r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector,
+                abi.encodeWithSelector(GaugeControllerAdmin.commit_transfer_ownership.selector, s2)
+            )
+        );
+        require(ck && keccak256(ckRet) == keccak256(abi.encode(new bytes(0))), "post-retirement raw commit mediated");
+        require(g.r.pendingControllerAdmin() == s2 && g.c.future_admin() == s2, "raw commit recorded the nominee");
+        (bool ap3, bytes memory ap3r) = _callFrom(
+            address(g.dao), address(g.r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
+        );
+        require(ap3 && g.c.admin() == s2 && ap3r.length == 0, "typed apply completes the raw-committed pair");
+
+        // Window 3: the inverse mixture — typed commit then raw execute apply.
+        Fixture memory h = _romediatedWindow();
+        address s3 = address(new RouterSuccessorMock());
+        vm.prank(address(h.dao));
+        h.r.commit_transfer_ownership(s3);
+        (bool ck2, bytes memory ck2Ret) = _callFrom(
+            address(h.dao),
+            address(h.r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector,
+                abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
+            )
+        );
+        require(ck2 && h.c.admin() == s3, "typed commit x raw apply share one state");
+        ck2Ret;
+    }
+
+    /// @dev Split-out junk matrix of the mediated-ownership birth (stack
+    /// relief): malformed ownership calldata is refused at the mediation
+    /// gate, never forwarded unmediated, and never corrupts the nominee.
+    function _romediatedJunk(Fixture memory f, address keeper, uint256 commitsBefore, uint256 appliesBefore) private {
+        bytes4 commitSel = GaugeControllerAdmin.commit_transfer_ownership.selector;
+        bytes4 applySel = GaugeControllerAdmin.apply_transfer_ownership.selector;
+        bytes[] memory junk = new bytes[](4);
+        junk[0] = abi.encodePacked(commitSel, abi.encode(keeper), bytes1(0x00)); // 37: trailing
+        junk[1] = abi.encodePacked(commitSel, abi.encode(uint256(uint160(keeper)) | (uint256(1) << 160))); // high bits
+        junk[2] = abi.encodePacked(commitSel, bytes31(0)); // 35: truncated
+        junk[3] = abi.encodeWithSelector(applySel, bytes32(0)); // 36 bytes: overlong apply
+        for (uint256 i = 0; i < junk.length; ++i) {
+            (bool jok, bytes memory jret) = _callFrom(
+                address(f.dao), address(f.r), abi.encodeWithSelector(GaugeControllerAdmin.execute.selector, junk[i])
+            );
+            require(
+                !jok && _isError(jret, GaugeControllerAdmin.InvalidOwnershipCalldata.selector, ""),
+                "malformed ownership payload refused"
+            );
+        }
+        require(
+            f.c.commitCalls() == commitsBefore && f.c.applyCalls() == appliesBefore,
+            "malformed payloads never reached C"
+        );
+        require(
+            f.r.pendingControllerAdmin() == keeper && f.c.future_admin() == keeper, "nominee survived the junk matrix"
+        );
+    }
+
+    /// @dev One operable post-retirement window for the mediated-ownership
+    /// birth: genuine seating, a router-mediated handback to D (this is the
+    /// retirement event; the apply that latched it used the TYPED lane), and
+    /// a genuine C two-step reseat of R performed directly by D as incumbent.
+    function _romediatedWindow() internal returns (Fixture memory f) {
+        f = _seatedFixture();
+        vm.startPrank(address(f.dao));
+        f.r.commit_transfer_ownership(address(f.dao));
+        f.r.apply_transfer_ownership();
+        vm.stopPrank();
+        require(f.r.retired() && f.c.admin() == address(f.dao), "retired via handback to D");
+        _reseatCanonical(f);
     }
 }
 

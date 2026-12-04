@@ -8,7 +8,6 @@ import {ICurveGauge} from "../contracts/interfaces/ICurveGauge.sol";
 import {MockERC20} from "../contracts/mocks/MockERC20.sol";
 import {MockPool} from "../contracts/mocks/MockPool.sol";
 import {MockGauge} from "../contracts/mocks/MockGauge.sol";
-import {MockCurveRegistry} from "../contracts/mocks/MockCurveRegistry.sol";
 import {MockListingController} from "../contracts/mocks/MockListingController.sol";
 import {MockFeeDistributor} from "../contracts/mocks/MockFeeDistributor.sol";
 import {MockIncentivePlatform} from "../contracts/mocks/MockIncentivePlatform.sol";
@@ -113,7 +112,6 @@ contract SettlementTest is TestBase {
     uint256 internal constant T0 = 1794441600; // Thu 2026-11-12 00:00 UTC
 
     MockERC20 internal token;
-    MockCurveRegistry internal registry;
     MockListingController internal controller;
     MockFeeDistributor internal fd;
     MockIncentivePlatform internal votium;
@@ -134,7 +132,6 @@ contract SettlementTest is TestBase {
         stranger = actor("stranger");
 
         token = new MockERC20(18);
-        registry = new MockCurveRegistry();
         controller = new MockListingController(controllerDao, int128(2));
         vm.warp(T0);
         fd = new MockFeeDistributor(address(token), fdAdmin, T0);
@@ -149,7 +146,6 @@ contract SettlementTest is TestBase {
             address(token),
             address(controller),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(votium), address(voteMarket), 5000),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -176,11 +172,6 @@ contract SettlementTest is TestBase {
     // fixtures
     // ---------------------------------------------------------------
 
-    function _coins(address a, address b) internal pure returns (address[8] memory c) {
-        c[0] = a;
-        c[1] = b;
-    }
-
     function deployAuthenticatedPool(uint256 handlerId, uint256 gaugeIndex)
         internal
         returns (address pool, address gauge, address lp)
@@ -188,15 +179,15 @@ contract SettlementTest is TestBase {
         lp = address(new MockERC20(18));
         pool = address(new MockPool());
         gauge = address(new MockGauge(lp));
-        registry.setPool(pool, handlerId, lp, _coins(address(new MockERC20(18)), address(new MockERC20(18))), 2);
-        registry.setGauge(pool, handlerId, gaugeIndex, gauge, 0);
     }
 
     /// @dev Paid listing of a fresh authenticated gauge at the current time.
     function listFresh(uint256 handlerId, uint256 gaugeIndex) internal returns (address pool, address gauge) {
+        handlerId;
+        gaugeIndex;
         (pool, gauge,) = deployAuthenticatedPool(handlerId, gaugeIndex);
         vm.prank(payer);
-        lister.listGauge(pool, gauge, gaugeIndex, handlerId);
+        lister.listGauge(gauge);
     }
 
     /// @dev Kill the gauge for settlement via its admin-side flag (A2): flip
@@ -215,7 +206,7 @@ contract SettlementTest is TestBase {
         // epoch: full week wait.
         (address poolA, address gaugeA,) = deployAuthenticatedPool(0, 0);
         vm.warp(T0);
-        listPaidAt(poolA, gaugeA, 0, 0);
+        listPaidAt(poolA, gaugeA);
         assertEq(lister.getListing(gaugeA).listingEpoch, T0, "L at boundary");
         vm.warp(T0 + WEEK - 1);
         (uint256 r, uint256 c) = lister.checkpoint(gaugeA);
@@ -240,7 +231,7 @@ contract SettlementTest is TestBase {
     function _tMinusOneListingEdges() internal {
         (address poolB, address gaugeB,) = deployAuthenticatedPool(1, 0);
         vm.warp(T0 - 1);
-        listPaidAt(poolB, gaugeB, 0, 1);
+        listPaidAt(poolB, gaugeB);
         assertEq(lister.getListing(gaugeB).listingEpoch, T0 - WEEK, "L floored to prior Thursday");
         (uint256 rB, uint256 cB) = lister.checkpoint(gaugeB);
         assertEq(rB + cB, 0, "T-1 listing: nothing at maturity-1");
@@ -262,7 +253,7 @@ contract SettlementTest is TestBase {
     function _tPlusOneFreshListingEdges() internal {
         (address poolC2, address gaugeC2,) = deployAuthenticatedPool(2, 0);
         vm.warp(T0 + 1);
-        listPaidAt(poolC2, gaugeC2, 0, 2);
+        listPaidAt(poolC2, gaugeC2);
         assertEq(lister.getListing(gaugeC2).listingEpoch, T0, "T+1 listing floors to the new epoch");
         vm.warp(T0 + WEEK - 1);
         (uint256 rC, uint256 cC) = lister.checkpoint(gaugeC2);
@@ -284,9 +275,10 @@ contract SettlementTest is TestBase {
         assertEq(lister.getListing(gaugeC2).epochsReleased, 1, "T+1 listing: counter still one");
     }
 
-    function listPaidAt(address pool, address gauge, uint256 gaugeIndex, uint256 handlerId) internal {
+    function listPaidAt(address pool, address gauge) internal {
+        pool;
         vm.prank(payer);
-        lister.listGauge(pool, gauge, gaugeIndex, handlerId);
+        lister.listGauge(gauge);
     }
 
     function test_FourEpochQuarterRelease() public {
@@ -574,7 +566,6 @@ contract SettlementTest is TestBase {
             address(token),
             address(ctlB_),
             address(fdLive_),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(pv_), address(pm_), 5000),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -590,7 +581,7 @@ contract SettlementTest is TestBase {
         vm.stopPrank();
         (poolK_, gaugeK_,) = deployAuthenticatedPool(3, 0);
         vm.prank(payer);
-        lb_.listGauge(poolK_, gaugeK_, 0, 3);
+        lb_.listGauge(gaugeK_);
         uint256 tK = lb_.getListing(gaugeK_).listingEpoch;
         // Explicitly nonzero scheduled weight (admin setup, not a paid seed):
         // the kill must land with raw weight still nonzero.
@@ -699,7 +690,12 @@ contract SettlementTest is TestBase {
     /// the paid-partial cell seizes only its unreleased remainder. Cells
     /// live in per-fixture helpers to keep the stack shallow (the same
     /// convention as the mid-catch-up fixtures above).
-    function test_KillViaGaugeFlagOnlyConfiscates() public {
+    /// @notice HYBRID3 §8.3 rewrite (was test_KillViaGaugeFlagOnlyConfiscates):
+    /// BELOW the fixed twelve-week deadline, an observed-true current
+    /// `is_killed()` flag alone confiscates across the full entrypoint x
+    /// timing matrix — priority is independent of controller weight, matured
+    /// dues and caller identity, and every cell runs strictly pre-expiry.
+    function test_H3_PreExpiryKillUsesGaugeFlagOnly() public {
         // (a) checkpoint x listing epoch (no dues), weight nonzero.
         _flagTrueCheckpointListingEpoch(31337, 0);
         // (b) checkpoint x matured-UNPAID dues, weight nonzero.
@@ -884,7 +880,13 @@ contract SettlementTest is TestBase {
     /// @dev exec7 (E7.2): flag false is live at ANY weight — fresh zero, an
     /// explicit admin nonzero-to-zero change, and a weight-only flip during a
     /// quarter's callback. Nothing is ever seized and later quarters still fund.
-    function test_WeightZeroWithoutKilledFlagDoesNotConfiscate() public {
+    /// @notice HYBRID3 §8.3 rewrite (was
+    /// test_WeightZeroWithoutKilledFlagDoesNotConfiscate): BELOW expiry,
+    /// controller weight — zero, nonzero, changed, or dropped to zero
+    /// mid-call — NEVER triggers forfeiture; only an observed-true kill flag
+    /// can. The twelve-week expiry is a SEPARATE trigger (witnessed by the
+    /// HYBRID3Expiry suite) and is not reachable from any cell here.
+    function test_H3_PreExpiryZeroWeightDoesNotConfiscate() public {
         // (a) fresh weight zero, flag false.
         (, address gauge) = listFresh(0, 0);
         assertEq(controller.get_gauge_weight(gauge), 0, "fresh weight zero");
@@ -1068,10 +1070,8 @@ contract SettlementTest is TestBase {
         address lp = address(new MockERC20(18));
         address pool = address(new MockPool());
         GarbageFlagGauge garbageGauge = new GarbageFlagGauge(lp);
-        registry.setPool(pool, 2, lp, _coins(address(new MockERC20(18)), address(new MockERC20(18))), 2);
-        registry.setGauge(pool, 2, 0, address(garbageGauge), 0);
         vm.prank(payer);
-        lister.listGauge(pool, address(garbageGauge), 0, 2);
+        lister.listGauge(address(garbageGauge));
         uint256 listingEpochG = lister.getListing(address(garbageGauge)).listingEpoch;
         vm.warp(listingEpochG + WEEK); // this listing's first actual maturity
         garbageGauge.setGarbage(true);
@@ -1147,7 +1147,12 @@ contract SettlementTest is TestBase {
     /// read failures propagate while controller failures do not; unknown
     /// records return zero without any dependency read (terminal records are
     /// covered by test_TerminalStatesSkipKillOracleReads).
-    function test_ReleasableUsesGaugeFlagOnly() public {
+    /// @notice HYBRID3 §8.3 rewrite (was test_ReleasableUsesGaugeFlagOnly):
+    /// the DEADLINE is checked BEFORE the flag read: terminal records and a
+    /// time-expired-but-unsettled Active record quote zero WITHOUT any
+    /// external read; an unexpired Active record reads the flag (faults
+    /// propagate) and returns gross matured-unpaid quarters only when false.
+    function test_H3_ReleasableUsesDeadlineThenGaugeFlag() public {
         // (a) zero weight, flag false: exact amounts, decaying with payments.
         (, address gaugeZ) = listFresh(0, 0);
         assertEq(controller.get_gauge_weight(gaugeZ), 0, "zero weight");
@@ -1199,16 +1204,37 @@ contract SettlementTest is TestBase {
         // (f) unknown record returns 0 without any read. (The terminal-state
         // releasable matrix belongs to test_TerminalStatesSkipKillOracleReads.)
         assertEq(lister.releasable(actor("neverListed")), 0, "unknown: zero without reads");
+
+        // (g) H3-X02/H3-X03 deadline precedence: a PAST-DEADLINE, not-yet-
+        // settled Active record quotes zero with NO external read at all —
+        // even a poisoned gauge getter is never touched — while its full
+        // liability stays reserved for the expiry branch and the clock alone
+        // is not terminal.
+        (, address gaugeExp) = listFresh(3, 0); // listed at the current time
+        uint256 listedExp = block.timestamp;
+        vm.warp(listedExp + 12 * WEEK);
+        MockGauge(gaugeExp).setKilledReadRevert(true);
+        assertEq(lister.releasable(gaugeExp), 0, "expired Active: zero quote without any read");
+        CurveGaugeLister.Listing memory recExp = lister.getListing(gaugeExp);
+        assertEq(uint8(recExp.status), uint8(CurveGaugeLister.Status.Active), "the clock alone is not terminal");
+        assertEq(recExp.remaining, FEE, "full liability retained while forfeiture waits");
+        assertEq(recExp.confiscated, 0, "no accounting success inferred from the clock");
+        MockGauge(gaugeExp).setKilledReadRevert(false);
     }
 
-    /// @dev exec7 (E7.2): Exhausted, Confiscated and DaoExempt remain no-ops
-    /// for checkpoint/confiscate/releasable when BOTH dependency getters
-    /// revert; no events, transfers or new receipts appear; a confiscated
-    /// record cannot be reopened by unkill/weight restoration; unknown
-    /// settlement calls retain UnknownGauge.
+    /// @dev exec7 (E7.2) extended per HYBRID3 §8.3: Exhausted, Confiscated,
+    /// DaoExempt AND Expired remain no-ops for checkpoint/confiscate/
+    /// releasable when BOTH dependency getters revert; no events, transfers
+    /// or new receipts appear; a confiscated record cannot be reopened by
+    /// unkill/weight restoration; unknown settlement calls retain
+    /// UnknownGauge. The Expired member is committed through the DEADLINE
+    /// branch with its gauge getter already poisoned — proving the expiry
+    /// path performs no kill read (H3-X03) — and is then re-observed under
+    /// the same total getter poisoning as every other terminal state.
     function test_TerminalStatesSkipKillOracleReads() public {
         (, address gaugeX) = listFresh(0, 0); // -> Exhausted
         (, address gaugeK) = listFresh(1, 0); // -> Confiscated
+        (, address gaugeE) = listFresh(4, 0); // -> Expired (deadline trigger)
         (address poolD, address gaugeD,) = deployAuthenticatedPool(2, 0); // DaoExempt
         vm.warp(T0 + 4 * WEEK);
         lister.checkpoint(gaugeX);
@@ -1216,7 +1242,23 @@ contract SettlementTest is TestBase {
         vm.prank(stranger);
         lister.confiscate(gaugeK);
         vm.prank(daoOwner);
-        lister.listGaugeNoEscrow(poolD, gaugeD, 0, 2, 0);
+        lister.listGaugeNoEscrow(gaugeD, 0);
+
+        // Commit the Expired terminal at the deadline with a DEAD gauge ABI:
+        // the flag read is not performed on this branch, so the settlement
+        // cannot be vetoed by an unavailable gauge (and no venue is called).
+        vm.warp(T0 + 12 * WEEK);
+        MockGauge(gaugeE).setKilledReadRevert(true);
+        vm.recordLogs();
+        (uint256 rE, uint256 cE) = lister.checkpoint(gaugeE);
+        Vm.Log[] memory logsE = vm.getRecordedLogs();
+        assertEq(rE, 0, "expiry releases nothing");
+        assertEq(cE, FEE, "expiry forfeits the whole unspent remainder");
+        assertTrue(
+            hasEventFrom(logsE, address(lister), keccak256("EscrowExpired(address,address,uint256,uint256)")),
+            "expired completion event"
+        );
+        assertEq(uint8(lister.getListing(gaugeE).status), uint8(CurveGaugeLister.Status.Expired), "E expired");
         assertEq(uint8(lister.getListing(gaugeX).status), uint8(CurveGaugeLister.Status.Exhausted), "X exhausted");
         assertEq(uint8(lister.getListing(gaugeK).status), uint8(CurveGaugeLister.Status.Confiscated), "K confiscated");
         assertEq(uint8(lister.getListing(gaugeD).status), uint8(CurveGaugeLister.Status.DaoExempt), "D exempt");
@@ -1231,7 +1273,8 @@ contract SettlementTest is TestBase {
         MockGauge(gaugeX).setKilledReadRevert(true);
         MockGauge(gaugeK).setKilledReadRevert(true);
         MockGauge(gaugeD).setKilledReadRevert(true);
-        address[3] memory terminal = [gaugeX, gaugeK, gaugeD];
+        // gaugeE's read stays poisoned from the deadline branch above.
+        address[4] memory terminal = [gaugeX, gaugeK, gaugeD, gaugeE];
         uint256 fdBefore = token.balanceOf(address(fd));
         for (uint256 i = 0; i < terminal.length; ++i) {
             vm.recordLogs();
@@ -1557,7 +1600,6 @@ contract SettlementTest is TestBase {
             address(tokenB),
             address(controllerB),
             address(fdB),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(ownerAdapter), address(marketB), 5000),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -1595,8 +1637,7 @@ contract SettlementTest is TestBase {
         (ownerPoolFree, ownerGaugeFree,) = deployAuthenticatedPool(3, 0);
         assertTrue(
             ownerAdapter.fireCallback(
-                address(listerB),
-                abi.encodeCall(CurveGaugeLister.listGaugeNoEscrow, (ownerPoolFree, ownerGaugeFree, 0, 3, 2))
+                address(listerB), abi.encodeCall(CurveGaugeLister.listGaugeNoEscrow, (ownerGaugeFree, 2))
             ),
             "contract owner free-lists outside settlement with authenticated metadata"
         );
@@ -1609,9 +1650,7 @@ contract SettlementTest is TestBase {
         (ownerPoolPaid, ownerGaugePaid,) = deployAuthenticatedPool(4, 0);
         ownerAdapterBalPaid = tokenB.balanceOf(address(ownerAdapter));
         assertTrue(
-            ownerAdapter.fireCallback(
-                address(listerB), abi.encodeCall(CurveGaugeLister.listGauge, (ownerPoolPaid, ownerGaugePaid, 0, 4))
-            ),
+            ownerAdapter.fireCallback(address(listerB), abi.encodeCall(CurveGaugeLister.listGauge, (ownerGaugePaid))),
             "funded paid listing succeeds outside settlement"
         );
         assertEq(
@@ -1624,7 +1663,7 @@ contract SettlementTest is TestBase {
         // The gauge that will settle while owner callbacks are injected.
         (ownerPoolLive, ownerGaugeLive,) = deployAuthenticatedPool(5, 0);
         vm.prank(payer);
-        listerB.listGauge(ownerPoolLive, ownerGaugeLive, 0, 5);
+        listerB.listGauge(ownerGaugeLive);
     }
 
     function _ownerCallsBlockedInsideSettlement() internal {
@@ -1639,9 +1678,7 @@ contract SettlementTest is TestBase {
         ownerAdapter.setReentry(address(0), "");
 
         (address poolFree2, address gaugeFree2,) = deployAuthenticatedPool(6, 0);
-        ownerAdapter.setReentry(
-            address(listerB), abi.encodeCall(CurveGaugeLister.listGaugeNoEscrow, (poolFree2, gaugeFree2, 0, 6, 2))
-        );
+        ownerAdapter.setReentry(address(listerB), abi.encodeCall(CurveGaugeLister.listGaugeNoEscrow, (gaugeFree2, 2)));
         vm.warp(tLive + 2 * WEEK);
         (rOwn,) = listerB.checkpoint(ownerGaugeLive);
         assertEq(rOwn, QUARTER, "quarter two funds");
@@ -1657,9 +1694,7 @@ contract SettlementTest is TestBase {
         (address poolPaid2, address gaugePaid2,) = deployAuthenticatedPool(7, 0);
         uint256 adapterBalIn = tokenB.balanceOf(address(ownerAdapter));
         uint256 listerBBalIn = tokenB.balanceOf(address(listerB));
-        ownerAdapter.setReentry(
-            address(listerB), abi.encodeCall(CurveGaugeLister.listGauge, (poolPaid2, gaugePaid2, 0, 7))
-        );
+        ownerAdapter.setReentry(address(listerB), abi.encodeCall(CurveGaugeLister.listGauge, (gaugePaid2)));
         vm.warp(tLive + 3 * WEEK);
         (rOwn,) = listerB.checkpoint(ownerGaugeLive);
         assertEq(rOwn, QUARTER, "quarter three funds");
@@ -1705,7 +1740,7 @@ contract SettlementTest is TestBase {
         token.setTransferBehavior(0, true, false);
         (address poolA, address gaugeA,) = deployAuthenticatedPool(0, 0);
         uint256 payerBefore = token.balanceOf(payer);
-        listPaidRevert(poolA, gaugeA, 0);
+        listPaidRevert(poolA, gaugeA);
         assertEq(token.balanceOf(payer), payerBefore, "false-return: fee not taken");
         assertEq(
             uint8(lister.getListing(gaugeA).status), uint8(CurveGaugeLister.Status.Unlisted), "false-return: no record"
@@ -1716,7 +1751,7 @@ contract SettlementTest is TestBase {
         token.setTransferBehavior(100, false, false); // burns 1% on every move
         (address poolB, address gaugeB,) = deployAuthenticatedPool(1, 0);
         payerBefore = token.balanceOf(payer);
-        listPaidRevert(poolB, gaugeB, 1);
+        listPaidRevert(poolB, gaugeB);
         assertEq(token.balanceOf(payer), payerBefore, "taxed receipt rolled back");
         assertEq(token.balanceOf(address(lister)), 0, "lister holds nothing from taxed receipt");
         assertEq(
@@ -1728,7 +1763,7 @@ contract SettlementTest is TestBase {
         // (c) empty-return transfers are supported (accepted with real deltas).
         token.setTransferBehavior(0, false, true);
         (address poolC, address gaugeC,) = deployAuthenticatedPool(2, 0);
-        listPaidAt(poolC, gaugeC, 0, 2);
+        listPaidAt(poolC, gaugeC);
         assertEq(uint8(lister.getListing(gaugeC).status), uint8(CurveGaugeLister.Status.Active), "empty-return listed");
         assertEq(token.balanceOf(address(lister)), FEE, "empty-return fee held");
         token.setTransferBehavior(0, false, false);
@@ -1942,10 +1977,11 @@ contract SettlementTest is TestBase {
         );
     }
 
-    function listPaidRevert(address pool, address gauge, uint256 handlerId) internal {
+    function listPaidRevert(address pool, address gauge) internal {
+        pool;
         vm.prank(payer);
         vm.expectRevert();
-        lister.listGauge(pool, gauge, 0, handlerId);
+        lister.listGauge(gauge);
     }
 
     // ---------------------------------------------------------------
@@ -1965,6 +2001,12 @@ contract SettlementTest is TestBase {
     /// revert; at +86401 the DIRECT confiscation accounts the entire FEE
     /// (aligned recovery within one bucket) and becomes terminal.
     function test_AuditM01_StaleFortyWeekDistributorRevertsAndSafeRetryAllocatesAll() public {
+        // HYBRID3 §8.3: to exercise KILL with a 40-week-old FD, the listings
+        // are created RECENTLY relative to that old cursor (29 weeks after
+        // construction, 11 weeks before the seizure), so the new expiry
+        // dispatch never masks the kill/flag-read path and FD staleness is
+        // not shortened: listing age and FD cursor age are independent.
+        vm.warp(T0 + 29 * WEEK);
         (, address donorGauge) = listFresh(1, 0); // second live escrow
         (, address gauge) = listFresh(0, 0);
         killGauge(gauge);
@@ -2110,7 +2152,6 @@ contract SettlementTest is TestBase {
             address(token),
             address(hC_),
             address(hFd_),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(hV_), address(hM_), 5000),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -2126,8 +2167,13 @@ contract SettlementTest is TestBase {
         vm.stopPrank();
         (address pool, address gauge,) = deployAuthenticatedPool(0, 0);
         hGauge_ = gauge;
+        // HYBRID3 §8.3: the kill seizure must run BELOW the twelve-week
+        // deadline of THIS listing: list 11 weeks before `when` so the
+        // horizon edges exercise the kill branch against the stale cursor,
+        // never the independent expiry dispatch.
+        vm.warp(when - 11 * WEEK);
         vm.prank(payer);
-        hL_.listGauge(pool, gauge, 0, 0);
+        hL_.listGauge(gauge);
         MockGauge(gauge).setKilled(true);
 
         vm.warp(when);
@@ -2320,7 +2366,6 @@ contract SettlementTest is TestBase {
             address(token),
             address(ctlM_),
             address(fdM_),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(pvM_), address(pmM_), 5000),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -2336,7 +2381,7 @@ contract SettlementTest is TestBase {
         vm.stopPrank();
         (poolM_, gaugeM_,) = deployAuthenticatedPool(4, 0);
         vm.prank(payer);
-        listerM_.listGauge(poolM_, gaugeM_, 0, 4);
+        listerM_.listGauge(gaugeM_);
         uint256 tK = listerM_.getListing(gaugeM_).listingEpoch;
 
         // The kill fires from quarter one's final-endpoint callback; FD

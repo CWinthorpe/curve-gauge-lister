@@ -2,6 +2,7 @@
 pragma solidity 0.8.30;
 
 import {ForkFixture, IControllerVenue, IErc20Venue, IMetaRegistryVenue, IGaugeVenue, FVm} from "./ForkFixture.sol";
+import {ITrustedValidatorVenue as ITrustedValidatorVenueF} from "./ForkTrustedFactory.t.sol";
 import {CurveGaugeLister} from "../../contracts/CurveGaugeLister.sol";
 import {VotiumAdapter} from "../../contracts/adapters/VotiumAdapter.sol";
 import {VoteMarketAdapter} from "../../contracts/adapters/VoteMarketAdapter.sol";
@@ -297,7 +298,6 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
             CRVUSD,
             address(t.router),
             FEEDIST,
-            CurveGaugeLister.AdmissionConfig(METAREGISTRY, 8),
             CurveGaugeLister.PlatformConfig(address(t.va), address(t.vma), votiumBps),
             TRUSTED_VALIDATOR
         );
@@ -355,9 +355,18 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         return ok;
     }
 
-    /// @dev Scan the REAL MetaRegistry for a pool/gauge candidate that is
-    /// live, lp-consistent, type-valid and NOT yet in the controller
-    /// registry. Skips the pinned primary (callers may have consumed it).
+    /// @dev HYBRID3 §3.1/§8.1: candidate selection no longer runs a
+    /// MetaRegistry provenance scan — admission authentication is the pinned
+    /// validator's factory-led reciprocal proof. The scan picks the first
+    /// PINNED live candidate (identities retained from the fork records:
+    /// the primary AMM pair, the provenance-mirrored legacy pair, the
+    /// secondary predicate-control gauge, and the §3.5 root and vault
+    /// gauges) that carries code, is ABSENT from the real controller, reads
+    /// live (usable false is_killed) and is accepted by the real deployed
+    /// validator (`validateGauge(gauge) == true`). Pool is informational
+    /// only; the core never sees it. A candidate failing the live validator
+    /// is skipped (never forced); exhaustion of the pinned set is a hard
+    /// suite failure (BLOCKED semantics), never a skip or mock substitute.
     struct Candidate {
         address pool;
         address gauge;
@@ -366,49 +375,31 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         int128 gaugeType;
     }
 
+    address internal constant CAND_GAUGE_SECOND = 0x9D81d64A0e17d02EA8FD962FA13F4B89146d9a43;
+    address internal constant CAND_GAUGE_ROOT = 0x4eD2ea51f31e226567D63cf009051E6e81c0aF97;
+    address internal constant CAND_GAUGE_VAULT = 0x173c8B67823a4F7d80cB4D2B4ef375c2137d70cd;
+
     function _nextFreeCandidate(address skip1, address skip2) internal view returns (Candidate memory cd) {
-        IMetaRegistryVenue reg = IMetaRegistryVenue(METAREGISTRY);
-        for (uint256 h = 0; h < 4; ++h) {
-            for (uint256 idx = 0; idx < 6; ++idx) {
-                address pool = POOL_PRIMARY;
-                address g;
-                try reg.get_gauge(pool, idx, h) returns (address gotG) {
-                    g = gotG;
-                } catch {
-                    continue;
-                }
-                if (g == address(0) || g == skip1 || g == skip2) continue;
-                if (g.code.length == 0) continue;
-                if (_isRegistered(g)) continue;
-                address lp = reg.get_lp_token(pool, h);
-                if (lp == address(0)) continue;
-                try IGaugeVenue(g).is_killed() returns (bool killed) {
-                    if (killed) continue;
-                } catch {
-                    continue;
-                }
-                try IGaugeVenue(g).lp_token() returns (address got) {
-                    if (got != lp) continue;
-                } catch {
-                    continue;
-                }
-                int128 t;
-                try reg.get_gauge_type(pool, idx, h) returns (int128 gt) {
-                    t = gt;
-                } catch {
-                    continue;
-                }
-                if (t < 0 || t >= _c().n_gauge_types()) continue;
-                uint256 ncoins;
-                try reg.get_n_coins(pool, h) returns (uint256 nc) {
-                    ncoins = nc;
-                } catch {
-                    continue;
-                }
-                if (ncoins < 2) continue;
-                cd = Candidate(pool, g, idx, h, t);
-                return cd;
+        address[5] memory gaugesPool =
+            [GAUGE_PRIMARY, GAUGE_LEGACY_PROBE, CAND_GAUGE_SECOND, CAND_GAUGE_ROOT, CAND_GAUGE_VAULT];
+        address[5] memory poolsPool = [POOL_PRIMARY, POOL_LEGACY_PROBE, address(0), address(0), address(0)];
+        for (uint256 i = 0; i < gaugesPool.length; ++i) {
+            address g = gaugesPool[i];
+            if (g == address(0) || g == skip1 || g == skip2) continue;
+            if (g.code.length == 0) continue;
+            if (_isRegistered(g)) continue;
+            try IGaugeVenue(g).is_killed() returns (bool killed) {
+                if (killed) continue;
+            } catch {
+                continue;
             }
+            try ITrustedValidatorVenueF(TRUSTED_VALIDATOR).validateGauge(g) returns (bool trusted) {
+                if (!trusted) continue;
+            } catch {
+                continue;
+            }
+            cd = Candidate(poolsPool[i], g, 0, 0, 0);
+            return cd;
         }
         revert("NO FREE REAL CANDIDATE");
     }
@@ -936,7 +927,6 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
             CRVUSD,
             CONTROLLER,
             FEEDIST,
-            CurveGaugeLister.AdmissionConfig(METAREGISTRY, 8),
             CurveGaugeLister.PlatformConfig(address(t.va), address(t.vma), 10_000),
             TRUSTED_VALIDATOR
         );
@@ -964,7 +954,7 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         uint256 payerBefore = IErc20Venue(CRVUSD).balanceOf(payer());
         rvf.recordLogs();
         fvm.prank(payer());
-        t.lister.listGauge(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID);
+        t.lister.listGauge(GAUGE_PRIMARY);
         RouterForkVm.Log[] memory logs = rvf.getRecordedLogs();
 
         assertEq(IErc20Venue(CRVUSD).balanceOf(payer()), payerBefore - FEE, "FORK_PAID_RAW_ZERO exact fee");
@@ -995,17 +985,23 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         trT[1] = bytes32(uint256(uint160(payer())));
         trT[2] = bytes32(uint256(uint160(address(t.lister))));
         require(_countExactLog(logs, CRVUSD, trT, abi.encode(FEE)) == 1, "FORK_PAID_RAW_ZERO fee Transfer payload");
-        bytes32[] memory glT = new bytes32[](4);
-        glT[0] = keccak256("GaugeListed(address,address,address,int128,uint256,uint256,bool)");
+        bytes32[] memory glT = new bytes32[](3);
+        glT[0] = keccak256("GaugeListed(address,address,int128,uint256,uint256,uint256,uint256,bool)");
         glT[1] = bytes32(uint256(uint160(GAUGE_PRIMARY)));
-        glT[2] = bytes32(uint256(uint160(POOL_PRIMARY)));
-        glT[3] = bytes32(uint256(uint160(payer())));
+        glT[2] = bytes32(uint256(uint160(payer())));
         require(
             _countExactLog(
                 logs,
                 address(t.lister),
                 glT,
-                abi.encode(int128(0), uint256(t.lister.epochStart(block.timestamp)), FEE, false)
+                abi.encode(
+                    int128(0),
+                    uint256(block.timestamp),
+                    uint256(t.lister.epochStart(block.timestamp)),
+                    uint256(block.timestamp + 12 * WEEK),
+                    FEE,
+                    false
+                )
             ) == 1,
             "FORK_PAID_RAW_ZERO GaugeListed full payload"
         );
@@ -1040,7 +1036,7 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
 
         // DAO-free lane WHILE PAUSED: supplied nonzero weight forwarded exactly
         fvm.prank(DAO);
-        t.lister.listGaugeNoEscrow(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID, 4242);
+        t.lister.listGaugeNoEscrow(GAUGE_PRIMARY, 4242);
         assertEq(_c().get_gauge_weight(GAUGE_PRIMARY), 4242, "FORK_DAO_WEIGHT_AND_INDEPENDENCE supplied weight");
         _assertI128Eq(_c().gauge_types(GAUGE_PRIMARY), DERIVED_TYPE, "type kept");
         assertEq(t.lister.totalEscrow(), 0, "no escrow on DAO lane");
@@ -1123,7 +1119,7 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
 
         // positive granted control (payer lane)
         fvm.prank(payer());
-        t.lister.listGauge(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID);
+        t.lister.listGauge(GAUGE_PRIMARY);
         assertTrue(_isRegistered(GAUGE_PRIMARY), "granted control added");
 
         // fresh independent negative state: PRE-GRANT composition on its own
@@ -1167,14 +1163,13 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         require(!_isRegistered(GAUGE_LEGACY_PROBE), "legacy candidate free for the first member");
         rvf.recordLogs();
         fvm.prank(payer());
-        t.lister.listGauge(POOL_LEGACY_PROBE, GAUGE_LEGACY_PROBE, LEGACY_GAUGE_INDEX, LEGACY_HANDLER_ID);
+        t.lister.listGauge(GAUGE_LEGACY_PROBE);
         RouterForkVm.Log[] memory firstLogs = rvf.getRecordedLogs();
         require(_isRegistered(GAUGE_LEGACY_PROBE), "revoked subfixture admitted its first member");
         bytes32[] memory ngT = new bytes32[](1);
         ngT[0] = T_NEW_GAUGE_KEC;
         require(
-            _countExactLog(firstLogs, CONTROLLER, ngT, abi.encode(GAUGE_LEGACY_PROBE, LEGACY_GAUGE_TYPE, uint256(0)))
-                == 1,
+            _countExactLog(firstLogs, CONTROLLER, ngT, abi.encode(GAUGE_LEGACY_PROBE, int128(0), uint256(0))) == 1,
             "FORK_AUTH_FULL_ROLLBACK first member C NewGauge payload"
         );
         bytes32[] memory gaT = new bytes32[](3);
@@ -1182,20 +1177,26 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         gaT[1] = bytes32(uint256(uint160(address(t.lister))));
         gaT[2] = bytes32(uint256(uint160(GAUGE_LEGACY_PROBE)));
         require(
-            _countExactLog(firstLogs, address(t.router), gaT, abi.encode(LEGACY_GAUGE_TYPE, uint256(0))) == 1,
+            _countExactLog(firstLogs, address(t.router), gaT, abi.encode(int128(0), uint256(0))) == 1,
             "FORK_AUTH_FULL_ROLLBACK first member R GaugeAdded payload"
         );
-        bytes32[] memory glT = new bytes32[](4);
-        glT[0] = keccak256("GaugeListed(address,address,address,int128,uint256,uint256,bool)");
+        bytes32[] memory glT = new bytes32[](3);
+        glT[0] = keccak256("GaugeListed(address,address,int128,uint256,uint256,uint256,uint256,bool)");
         glT[1] = bytes32(uint256(uint160(GAUGE_LEGACY_PROBE)));
-        glT[2] = bytes32(uint256(uint160(POOL_LEGACY_PROBE)));
-        glT[3] = bytes32(uint256(uint160(payer())));
+        glT[2] = bytes32(uint256(uint160(payer())));
         require(
             _countExactLog(
                 firstLogs,
                 address(t.lister),
                 glT,
-                abi.encode(LEGACY_GAUGE_TYPE, uint256(t.lister.epochStart(block.timestamp)), FEE, false)
+                abi.encode(
+                    int128(0),
+                    uint256(block.timestamp),
+                    uint256(t.lister.epochStart(block.timestamp)),
+                    uint256(block.timestamp + 12 * WEEK),
+                    FEE,
+                    false
+                )
             ) == 1,
             "FORK_AUTH_FULL_ROLLBACK first member L GaugeListed payload"
         );
@@ -1222,12 +1223,15 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         Candidate memory cdR = _nextFreeCandidate(address(0), address(0));
         require(!_isRegistered(cdR.gauge), "regrant candidate still unregistered after negatives");
         fvm.prank(payer());
-        t.lister.listGauge(cdR.pool, cdR.gauge, cdR.gaugeIndex, cdR.handlerId);
+        cdR;
+        t.lister.listGauge(cdR.gauge);
         assertTrue(_isRegistered(cdR.gauge), "regrant restores the lane");
         // the kept first member is STILL registered/weighted after all of it
         assertTrue(_isRegistered(GAUGE_LEGACY_PROBE), "kept member after regrant cycle");
         assertEq(_c().get_gauge_weight(GAUGE_LEGACY_PROBE), 0, "kept member weight after regrant cycle");
-        _assertI128Eq(_c().gauge_types(GAUGE_LEGACY_PROBE), LEGACY_GAUGE_TYPE, "kept member type after regrant cycle");
+        _assertI128Eq(
+            _c().gauge_types(GAUGE_LEGACY_PROBE), int128(0), "kept member FIXED lister type 0 after regrant cycle"
+        );
     }
 
     function _runBothLaneNegatives(RouterTrio memory t, address firstGauge) internal {
@@ -1245,27 +1249,14 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
 
         rvf.recordLogs();
         fvm.prank(payer());
-        (bool paidOk, bytes memory paidRet) = address(t.lister)
-            .call(
-                abi.encodeWithSelector(
-                    CurveGaugeLister.listGauge.selector, cdA.pool, cdA.gauge, cdA.gaugeIndex, cdA.handlerId
-                )
-            );
+        (bool paidOk, bytes memory paidRet) =
+            address(t.lister).call(abi.encodeWithSelector(CurveGaugeLister.listGauge.selector, cdA.gauge));
         require(!paidOk, "FORK_AUTH_FULL_ROLLBACK revoked paid admitted");
         require(keccak256(paidRet) == keccak256(notAdder), "FORK_AUTH_FULL_ROLLBACK paid frame");
 
         fvm.prank(DAO);
         (bool daoOk, bytes memory daoRet) = address(t.lister)
-            .call(
-                abi.encodeWithSelector(
-                    CurveGaugeLister.listGaugeNoEscrow.selector,
-                    cdB.pool,
-                    cdB.gauge,
-                    cdB.gaugeIndex,
-                    cdB.handlerId,
-                    uint256(5)
-                )
-            );
+            .call(abi.encodeWithSelector(CurveGaugeLister.listGaugeNoEscrow.selector, cdB.gauge, uint256(5)));
         require(!daoOk, "FORK_AUTH_FULL_ROLLBACK revoked dao-free admitted");
         require(keccak256(daoRet) == keccak256(notAdder), "FORK_AUTH_FULL_ROLLBACK dao frame");
 
@@ -1294,7 +1285,7 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         );
         require(_logCount(negLogs, CONTROLLER, T_NEW_GAUGE_KEC) == 0, "FORK_AUTH_FULL_ROLLBACK no committed NewGauge");
         bytes32[] memory glTopic = new bytes32[](1);
-        glTopic[0] = keccak256("GaugeListed(address,address,address,int128,uint256,uint256,bool)");
+        glTopic[0] = keccak256("GaugeListed(address,address,int128,uint256,uint256,uint256,uint256,bool)");
         require(
             _logCount(negLogs, address(t.lister), glTopic[0]) == 0, "FORK_AUTH_FULL_ROLLBACK no committed GaugeListed"
         );
@@ -1520,9 +1511,9 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         // registered members"). The revoked fixture's retained first member
         // is the provenance-mirrored legacy pair (LEGACY_GAUGE_TYPE); the
         // pre-grant fixture has no member, only the address(0) placeholder.
-        s.first = _f05Member(t.lister, firstGauge, LEGACY_GAUGE_TYPE, firstGauge != address(0));
-        s.a = _f05Member(t.lister, cdA.gauge, cdA.gaugeType, true);
-        s.b = _f05Member(t.lister, cdB.gauge, cdB.gaugeType, true);
+        s.first = _f05Member(t.lister, firstGauge, int128(0), firstGauge != address(0));
+        s.a = _f05Member(t.lister, cdA.gauge, int128(0), true);
+        s.b = _f05Member(t.lister, cdB.gauge, int128(0), true);
         return s;
     }
 
@@ -1752,7 +1743,7 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         _approveFee(address(t.lister));
         _activate(t.lister);
         fvm.prank(payer());
-        t.lister.listGauge(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID);
+        t.lister.listGauge(GAUGE_PRIMARY);
 
         // CONF-02: the full prescribed rehearsal carries BOTH L lanes
         // (paid + DAO-free supplied weight) and the independent D→R route
@@ -1798,15 +1789,23 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         assertEq(t.lister.totalEscrow(), ent.escrow, "escrow liability intact");
         assertEq(IErc20Venue(CRVUSD).balanceOf(address(t.lister)), ent.custody, "fee custody intact");
 
-        // R permanently inert, including generic calls of public C functions
+        // HYBRID3 §4 table (was: "R permanently inert, including generic
+        // calls of public C functions"). Post-retirement: the positive
+        // grant lane is CLOSED at R (Retired), while D's execute lane
+        // remains OPEN and the PUBLIC C read it forwards SUCCEEDS — retired
+        // R is not a general D mute.
         (bool e1,) = _callFromAddr(
             DAO,
             address(r),
             abi.encodeWithSelector(GaugeControllerAdmin.execute.selector, abi.encodeWithSignature("n_gauge_types()"))
         );
-        (bool e2,) =
+        require(e1, "FORK_HANDBACK_DIRECT_D retired router muted D's public read lane");
+        (bool e2, bytes memory e2ret) =
             _callFromAddr(DAO, address(r), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, rando(), true));
-        require(!e1 && !e2, "FORK_HANDBACK_DIRECT_D retired router mutating");
+        require(
+            !e2 && keccak256(e2ret) == keccak256(_routerErr(GaugeControllerAdmin.Retired.selector, "")),
+            "FORK_HANDBACK_DIRECT_D retired positive grant must stay closed"
+        );
         // reads survive
         _assertI128Eq(r.n_gauge_types(), _c().n_gauge_types(), "retired reads survive");
 
@@ -1843,9 +1842,9 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         require(!_isRegistered(POOL_LEGACY_PROBE), "legacy pool candidate availability");
         require(!_isRegistered(GAUGE_LEGACY_PROBE), "legacy gauge candidate availability");
         fvm.prank(DAO);
-        t.lister.listGaugeNoEscrow(POOL_LEGACY_PROBE, GAUGE_LEGACY_PROBE, LEGACY_GAUGE_INDEX, LEGACY_HANDLER_ID, 4242);
+        t.lister.listGaugeNoEscrow(GAUGE_LEGACY_PROBE, 4242);
         assertEq(_c().get_gauge_weight(GAUGE_LEGACY_PROBE), 4242, "FORK_HANDBACK_DIRECT_D dao-free supplied weight");
-        _assertI128Eq(_c().gauge_types(GAUGE_LEGACY_PROBE), LEGACY_GAUGE_TYPE, "dao-free legacy type preserved");
+        _assertI128Eq(_c().gauge_types(GAUGE_LEGACY_PROBE), int128(0), "dao-free lane stamps fixed lister type 0");
         ent.daoFreeGauge = GAUGE_LEGACY_PROBE;
 
         address indep = _synthGauge("f07 independent D route");
@@ -1907,7 +1906,15 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
     // F08
     // ------------------------------------------------------------------
 
-    function test_Fork_SuccessorHandbackPermanentRetirement() public {
+    /// @notice HYBRID3 §8.3 rewrite of test_Fork_SuccessorHandbackPermanent
+    /// Retirement: retirement CLOSES DELEGATED ADMISSION against the real
+    /// canonical controller; it does not mute the DAO. The actual successor
+    /// administers under the same law and hands administration back; the
+    /// retired router's positive-grant lane and granted non-D add lane stay
+    /// closed forever, while D's execute/add/commit/apply lanes remain
+    /// available (rejection of displaced forwards comes from canonical C
+    /// itself).
+    function test_Fork_H3_RetiredDelegationAndSuccessorControl() public {
         _freshFork();
         _assertActorsDistinct();
         RouterTrio memory t = _deployRouterTrio(10_000);
@@ -1920,8 +1927,8 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         r1.commit_transfer_ownership(address(r2));
         fvm.prank(DAO);
         r1.apply_transfer_ownership();
-        assertEq(_c().admin(), address(r2), "FORK_SUCCESSOR_AND_RETIREMENT successor seated");
-        assertTrue(r1.retired(), "FORK_SUCCESSOR_AND_RETIREMENT original retired");
+        assertEq(_c().admin(), address(r2), "FORK_H3_RETIREMENT successor seated");
+        assertTrue(r1.retired(), "FORK_H3_RETIREMENT original retired");
         assertEq(r1.pendingControllerAdmin(), address(0), "original pending cleared");
 
         // successor administers under the same law
@@ -1931,7 +1938,7 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         assertTrue(_isRegistered(_synthGauge("f08 successor add")), "successor administered add");
 
         // L remains bound to the ORIGINAL router: no migration is claimed
-        assertEq(t.lister.controller(), address(r1), "FORK_SUCCESSOR_AND_RETIREMENT L stays on r1");
+        assertEq(t.lister.controller(), address(r1), "FORK_H3_RETIREMENT L stays on r1");
         fvm.prank(address(t.lister));
         (bool lAdd, bytes memory lAddRet) = address(r1)
             .call(
@@ -1941,8 +1948,9 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
             );
         require(
             !lAdd && keccak256(lAddRet) == keccak256(_routerErr(GaugeControllerAdmin.Retired.selector, "")),
-            "FORK_SUCCESSOR_AND_RETIREMENT L blocked on retired r1"
+            "FORK_H3_RETIREMENT granted non-D add stays closed on retired r1 (stored flag is history)"
         );
+        assertTrue(r1.isAdder(address(t.lister)), "stored grant flag unchanged by closure");
 
         // successor returns administration to D
         fvm.prank(DAO);
@@ -1952,22 +1960,148 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         assertEq(_c().admin(), DAO, "successor returned to D");
         assertTrue(r2.retired(), "successor retired after its own apply");
 
-        // explicit DISPOSABLE reseat negative (simulation; fork discarded):
-        // governance tooling must refuse this — the latch still holds.
+        // D is never mute at a retired router while it remains canonical-
+        // position-testable: with C.admin==D, r1's forwarded D add reaches C
+        // and C itself rejects the non-admin forwarder (real controller
+        // assert: empty revert data). The lane is OPEN; the rejection is
+        // C's, honestly attributed — NOT a router lifecycle gate.
+        (bool dAdd, bytes memory dAddRet) = _callFromAddr(
+            DAO,
+            address(r1),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.add_gauge.selector, _synthGauge("f08 d open lane"), int128(0), uint256(0)
+            )
+        );
+        require(!dAdd && dAddRet.length == 0, "FORK_H3_RETIREMENT D add lane forwarded to C");
+        require(!_isRegistered(_synthGauge("f08 d open lane")), "displaced forward left no C effect");
+
+        // D's positive grant stays closed at R (lifecycle), and the public
+        // read lane forwards successfully through retired r1.
+        (bool gOk, bytes memory gRet) =
+            _callFromAddr(DAO, address(r1), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, rando(), true));
+        require(
+            !gOk && keccak256(gRet) == keccak256(_routerErr(GaugeControllerAdmin.Retired.selector, "")),
+            "FORK_H3_RETIREMENT positive grant permanently closed"
+        );
+        (bool revOk,) = _callFromAddr(
+            DAO, address(r1), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, address(t.lister), false)
+        );
+        require(revOk && !r1.isAdder(address(t.lister)), "revoke cleanup stays open post-retirement");
+        (bool readOk,) = _callFromAddr(
+            DAO,
+            address(r1),
+            abi.encodeWithSelector(GaugeControllerAdmin.execute.selector, abi.encodeWithSignature("n_gauge_types()"))
+        );
+        require(readOk, "FORK_H3_RETIREMENT retired R is not a general D mute (public C read forwards)");
+
+        // Canonical reseating and the SECOND onward handback are witnessed
+        // by test_Fork_H3_RetiredRouterReseatAndOnwardHandback against the
+        // same real controller.
+    }
+
+    // ------------------------------------------------------------------
+    // F08b — HYBRID3 §8.4 birth: canonical reseat + onward handback
+    // ------------------------------------------------------------------
+
+    /// @notice Same lifecycle against canonical C with genuine DAO paths:
+    /// after a router-mediated handback, D RESEATS the retired router
+    /// through C's OWN two-step (no forced admin, no storage writes —
+    /// H3-R02 demands a genuine reseating proof). Stale grants do not
+    /// revive (positive grants and granted non-D adds stay closed even at
+    /// C.admin()==R), while D's add/type/weight administration works through
+    /// the reseated router and a SECOND onward handback to another reviewed
+    /// router completes through the same strict state machine.
+    function test_Fork_H3_RetiredRouterReseatAndOnwardHandback() public {
+        _freshFork();
+        _assertActorsDistinct();
+        RouterTrio memory t = _deployRouterTrio(10_000);
+        GaugeControllerAdmin r1 = t.router;
+        _seatRouter(r1);
+        _grantLister(r1, address(t.lister), true);
+
+        // Handback to D through r1's own mediated two-step (retirement event).
+        fvm.prank(DAO);
+        r1.commit_transfer_ownership(DAO);
+        fvm.prank(DAO);
+        r1.apply_transfer_ownership();
+        assertTrue(r1.retired() && _c().admin() == DAO, "retired, D incumbent");
+
+        // CANONICAL RESEAT: D drives C's own two-step back to r1 (the same
+        // genuine installation transport the production rehearsal uses,
+        // here as the pinned DAO itself; no forceAdmin, no vm.store).
         fvm.startPrank(DAO);
         _c().commit_transfer_ownership(address(r1));
         _c().apply_transfer_ownership();
         fvm.stopPrank();
-        assertEq(_c().admin(), address(r1), "mock reseat of retired r1");
-        (bool revive,) = _callFromAddr(
+        assertEq(_c().admin(), address(r1), "genuine canonical reseat completed");
+        assertTrue(r1.retired(), "retirement latched through reseating");
+
+        // Stale grants do NOT revive at C.admin()==R:
+        (bool lAdd, bytes memory lAddRet) = _callFromAddr(
+            address(t.lister),
+            address(r1),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.add_gauge.selector, _synthGauge("h3 stale grant add"), int128(0), uint256(0)
+            )
+        );
+        require(
+            !lAdd && keccak256(lAddRet) == keccak256(_routerErr(GaugeControllerAdmin.Retired.selector, "")),
+            "stale grant closed forever, even at genuine C.admin==R"
+        );
+        assertTrue(r1.isAdder(address(t.lister)), "stored flag is history");
+        (bool gOk, bytes memory gRet) =
+            _callFromAddr(DAO, address(r1), abi.encodeWithSelector(GaugeControllerAdmin.grant.selector, rando(), true));
+        require(
+            !gOk && keccak256(gRet) == keccak256(_routerErr(GaugeControllerAdmin.Retired.selector, "")),
+            "no reactivation via positive grant after reseating"
+        );
+
+        // D's own administration works THROUGH the reseated retired router:
+        // exact forwarded arguments reach canonical C and are accepted.
+        address dAdded = _synthGauge("h3 reseat d add");
+        fvm.prank(DAO);
+        r1.add_gauge(dAdded, int128(1), uint256(31337));
+        assertTrue(_isRegistered(dAdded), "D add accepted at reseated canonical position");
+        _assertI128Eq(_c().gauge_types(dAdded), int128(1), "independent nonzero type forwarded exactly");
+        assertEq(_c().get_gauge_weight(dAdded), 31337, "exact weight forwarded");
+
+        int128 typesBefore = _c().n_gauge_types();
+        (bool atOk,) = _callFromAddr(
             DAO,
             address(r1),
             abi.encodeWithSelector(
-                GaugeControllerAdmin.add_gauge.selector, _synthGauge("f08 reseat"), int128(0), uint256(0)
+                GaugeControllerAdmin.execute.selector, abi.encodeWithSignature("add_type(string)", "h3-reseat-type")
             )
         );
-        require(!revive, "FORK_SUCCESSOR_AND_RETIREMENT reseat revived router");
-        require(!_isRegistered(_synthGauge("f08 reseat")), "reseated add never reached C");
+        require(atOk, "D type administration through retired reseated router");
+        _assertI128Eq(_c().n_gauge_types(), typesBefore + 1, "add_type advanced the canonical bound");
+        (bool twOk,) = _callFromAddr(
+            DAO,
+            address(r1),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.execute.selector,
+                abi.encodeWithSignature("change_type_weight(int128,uint256)", int128(1), uint256(77))
+            )
+        );
+        require(twOk && r_type_weight(int128(1)) == 77, "change_type_weight forwarded and read back");
+
+        // SECOND onward handback to another reviewed router completes
+        // through the SAME strict shared nomination state machine.
+        GaugeControllerAdmin r3 = _router();
+        fvm.prank(DAO);
+        r1.commit_transfer_ownership(address(r3));
+        assertEq(r1.pendingControllerAdmin(), address(r3), "onward nominee stored locally");
+        assertEq(_c().future_admin(), address(r3), "onward nominee at canonical C");
+        fvm.prank(DAO);
+        r1.apply_transfer_ownership();
+        assertEq(_c().admin(), address(r3), "onward handback completed from retired router");
+        assertEq(r1.pendingControllerAdmin(), address(0), "nominee cleared");
+        // r3 can immediately serve (not mute, not sealed out of existence):
+        _grantLister(r3, address(t.lister), true);
+        address r3Added = _synthGauge("h3 r3 add");
+        fvm.prank(address(t.lister));
+        r3.add_gauge(r3Added, int128(0), uint256(5));
+        assertTrue(_isRegistered(r3Added), "successor router serves delegated adds");
     }
 
     // ------------------------------------------------------------------
@@ -2142,6 +2276,11 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         assertFalse(r.retired(), "active after install");
         require(!r.retired() && _c().admin() == address(r), "readbacks bound together");
 
+        // A second delegated adder, granted before retirement and NEVER
+        // revoked: the post-handback stale-grant witness below.
+        _grantLister(r, actor("f09 stale adder"), true);
+        assertTrue(r.isAdder(actor("f09 stale adder")), "stale adder granted pre-retirement");
+
         // ---- separate genuine vote completes the PRESCRIBED handback.
         // CONF-02: the governance action list now matches the authority
         // encoder exactly (review/routerplan/encode_payload.py handback:
@@ -2185,14 +2324,32 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         // the flag must actually be cleared by the genuine vote.
         assertFalse(r.isAdder(address(t.lister)), "FORK_REAL_GOVERNANCE_TRANSPORT prescribed handback revoked L");
 
-        // retired R is inert under the restored DAO administration
+        // HYBRID3 §4: the apply lane stays OPEN after retirement — the
+        // repeat apply fails at the LOCAL fresh-nomination requirement
+        // (NoPendingTransfer), not at a router lifecycle gate. Delegated
+        // adds and positive grants stay closed (Retired, witnessed by
+        // test_Fork_H3_RetiredDelegationAndSuccessorControl).
         (bool inertOk, bytes memory inertRet) = _callFromAddr(
             DAO, address(r), abi.encodeWithSelector(GaugeControllerAdmin.apply_transfer_ownership.selector)
         );
         require(
-            !inertOk && keccak256(inertRet) == keccak256(_routerErr(GaugeControllerAdmin.Retired.selector, "")),
-            "retired R still mutates"
+            !inertOk
+                && keccak256(inertRet) == keccak256(_routerErr(GaugeControllerAdmin.NoPendingTransfer.selector, "")),
+            "retired R apply without fresh commit must reject locally"
         );
+        (bool inertAdd, bytes memory inertAddRet) = _callFromAddr(
+            actor("f09 stale adder"),
+            address(r),
+            abi.encodeWithSelector(
+                GaugeControllerAdmin.add_gauge.selector, _synthGauge("f09 inert add"), int128(0), uint256(0)
+            )
+        );
+        require(
+            !inertAdd && keccak256(inertAddRet) == keccak256(_routerErr(GaugeControllerAdmin.Retired.selector, "")),
+            "delegated lane stays closed after genuine governance handback (stale grant is history)"
+        );
+        assertTrue(r.isAdder(actor("f09 stale adder")), "stored flag survives as history");
+        require(!_isRegistered(_synthGauge("f09 inert add")), "stale grant caused no C effect");
     }
 
     bytes32 internal constant EXECUTE_ROLE = keccak256("EXECUTE_ROLE");
@@ -2457,7 +2614,6 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
             CRVUSD,
             address(r),
             FEEDIST,
-            CurveGaugeLister.AdmissionConfig(METAREGISTRY, 8),
             CurveGaugeLister.PlatformConfig(address(va), address(vma), 10_000),
             TRUSTED_VALIDATOR
         );
@@ -2476,10 +2632,12 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
     function _f11Lanes(GaugeControllerAdmin r, CurveGaugeLister l) internal returns (address daoFreeGauge) {
         require(!_isRegistered(GAUGE_LEGACY_PROBE), "legacy gauge candidate availability");
         fvm.prank(DAO);
-        l.listGaugeNoEscrow(POOL_LEGACY_PROBE, GAUGE_LEGACY_PROBE, LEGACY_GAUGE_INDEX, LEGACY_HANDLER_ID, 4242);
+        l.listGaugeNoEscrow(GAUGE_LEGACY_PROBE, 4242);
         assertEq(_c().get_gauge_weight(GAUGE_LEGACY_PROBE), 4242, "FORK_PARIS_LIFECYCLE dao-free supplied weight");
         _assertI128Eq(
-            r.gauge_types(GAUGE_LEGACY_PROBE), LEGACY_GAUGE_TYPE, "dao-free membership via Paris read-through"
+            r.gauge_types(GAUGE_LEGACY_PROBE),
+            int128(0),
+            "dao-free membership at fixed lister type 0 via Paris read-through"
         );
         daoFreeGauge = GAUGE_LEGACY_PROBE;
 
@@ -2487,7 +2645,7 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         _fundPayer(payer(), 1);
         _approveFee(address(l));
         fvm.prank(payer());
-        l.listGauge(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID);
+        l.listGauge(GAUGE_PRIMARY);
         assertEq(_c().get_gauge_weight(GAUGE_PRIMARY), 0, "FORK_PARIS_LIFECYCLE paid raw zero");
         assertTrue(_isRegistered(GAUGE_PRIMARY), "FORK_PARIS_LIFECYCLE paid membership real");
     }
@@ -2624,7 +2782,7 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
             rvf.deployCode("out/GaugeControllerAdmin.sol/GaugeControllerAdmin.json", abi.encode(CONTROLLER, DAO));
         require(viaCheat != address(0), "FORK_PARIS_LIFECYCLE deployCode reference instance");
         bytes memory initcode = abi.encodePacked(creation, abi.encode(CONTROLLER, DAO));
-        require(initcode.length == 5396, "FORK_PARIS_LIFECYCLE selected initcode with two address arguments");
+        require(initcode.length == 4390, "FORK_PARIS_LIFECYCLE selected initcode with two address arguments");
         require(expectedRuntime.length + 64 <= initcode.length, "artifact runtime shorter than initcode");
         uint256 senderBalBefore = address(this).balance;
         address parisR;
@@ -2634,11 +2792,11 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         require(address(this).balance == senderBalBefore, "FORK_PARIS_LIFECYCLE no value forwarded by construction");
         require(parisR != address(0), "FORK_PARIS_LIFECYCLE Paris initcode deploy");
         require(keccak256(parisR.code) == keccak256(viaCheat.code), "FORK_PARIS_LIFECYCLE full runtime byte identity");
-        require(parisR.code.length == 4786, "FORK_PARIS_LIFECYCLE selected Paris runtime size");
+        require(parisR.code.length == 3806, "FORK_PARIS_LIFECYCLE selected Paris runtime size");
         // The fork-profile (Cancun) analog must be a DIFFERENT artifact: a
         // silent profile substitution cannot pass this rehearsal.
         GaugeControllerAdmin cancunAnalog = _router();
-        require(address(cancunAnalog).code.length == 4683, "FORK_PARIS_LIFECYCLE Cancun analog size");
+        require(address(cancunAnalog).code.length == 3712, "FORK_PARIS_LIFECYCLE Cancun analog size");
         require(
             keccak256(address(cancunAnalog).code) != keccak256(parisR.code), "FORK_PARIS_LIFECYCLE profile separation"
         );
@@ -2753,12 +2911,12 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
                 GaugeControllerAdmin.add_gauge.selector, _synthGauge("f12 inert"), int128(0), uint256(0)
             )
         );
-        require(
-            !inertAdd
-                && keccak256(inertRet)
-                    == keccak256(_routerErr(GaugeControllerAdmin.NotControllerAdmin.selector, abi.encode(DAO))),
-            "FORK_INTERRUPTED never-seated R mutated"
-        );
+        // HYBRID3 H3-R04: the router-local incumbency precheck is retired.
+        // D's add lane is OPEN: the call is FORWARDED to canonical C, which
+        // rejects its own non-admin sender (Vyper assert: empty revert data)
+        // — the never-seated R still mutates nothing at C.
+        require(!inertAdd && inertRet.length == 0, "FORK_INTERRUPTED never-seated R mutated");
+        require(!_isRegistered(_synthGauge("f12 inert")), "forwarded rejected add left no membership");
     }
 
     /// @dev Phase (3): recovery — nominee replacement before apply, corrected
@@ -2793,7 +2951,7 @@ abstract contract ForkGaugeControllerAdminSpec is ForkFixture {
         _approveFee(address(t.lister));
         _activate(t.lister);
         fvm.prank(payer());
-        t.lister.listGauge(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID);
+        t.lister.listGauge(GAUGE_PRIMARY);
         assertTrue(_isRegistered(GAUGE_PRIMARY), "FORK_INTERRUPTED recovered composition admits");
         assertEq(_c().get_gauge_weight(GAUGE_PRIMARY), 0, "recovered paid raw zero");
 

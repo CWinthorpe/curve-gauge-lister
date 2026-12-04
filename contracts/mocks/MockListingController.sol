@@ -42,11 +42,14 @@ contract MockListingController is IListingController {
     error AddFailed();
     error ReadFailed();
 
-    /// @notice Establish the upstream DAO fixture admin and positive count of
-    /// valid types.
+    /// @notice Establish the upstream DAO fixture admin and the count of
+    /// valid types. HYBRID3: zero is admitted so witnesses can exercise the
+    /// controller's ABSENCE of a valid type 0 (`n_gauge_types() <= 0` ->
+    /// core `BadGaugeType`); every honest fixture still uses a positive
+    /// count.
     constructor(address dao_, int128 gaugeTypeCount_) {
         require(dao_ != address(0), "dao zero");
-        require(gaugeTypeCount_ > 0, "types");
+        require(gaugeTypeCount_ >= 0, "types");
         _dao = dao_;
         _gaugeTypeCount = gaugeTypeCount_;
     }

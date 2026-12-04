@@ -91,7 +91,10 @@ contract RouterControllerMock {
 
     constructor(address admin_, int128 initialTypes) {
         admin = admin_;
-        require(initialTypes > 0, "types");
+        // HYBRID3: 0 is admitted so witnesses can exercise the ABSENCE of a
+        // valid type 0 through the composed lane (core BadGaugeType before
+        // any effect); honest compositions keep a positive count.
+        require(initialTypes >= 0, "types");
         for (int128 i = 0; i < initialTypes; ++i) {
             _typeNames.push(string(abi.encodePacked("type-", _itoa(uint256(int256(i))))));
         }

@@ -12,7 +12,6 @@ import {AdapterOwnable} from "../contracts/libraries/AdapterOwnable.sol";
 import {MockERC20} from "../contracts/mocks/MockERC20.sol";
 import {MockPool} from "../contracts/mocks/MockPool.sol";
 import {MockGauge} from "../contracts/mocks/MockGauge.sol";
-import {MockCurveRegistry} from "../contracts/mocks/MockCurveRegistry.sol";
 import {MockListingController} from "../contracts/mocks/MockListingController.sol";
 import {MockFeeDistributor} from "../contracts/mocks/MockFeeDistributor.sol";
 import {MockVotiumV2} from "../contracts/mocks/MockVotiumV2.sol";
@@ -96,7 +95,6 @@ contract AdaptersTest is TestBase {
 
     MockERC20 internal token;
     MockERC20 internal otherToken;
-    MockCurveRegistry internal registry;
     MockListingController internal controller;
     MockFeeDistributor internal fd;
     MockVotiumV2 internal votiumMock;
@@ -122,7 +120,6 @@ contract AdaptersTest is TestBase {
 
         token = new MockERC20(18);
         otherToken = new MockERC20(18);
-        registry = new MockCurveRegistry();
         controller = new MockListingController(controllerDao, int128(2));
         vm.warp(T0);
         // The verified CampaignRemoteManager ingress guard (C1:1749) requires
@@ -147,7 +144,6 @@ contract AdaptersTest is TestBase {
             address(token),
             address(controller),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(votiumAdapter), address(vmAdapter), 5000),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -183,11 +179,6 @@ contract AdaptersTest is TestBase {
     // fixtures
     // ---------------------------------------------------------------
 
-    function _coins(address a, address b) internal pure returns (address[8] memory c) {
-        c[0] = a;
-        c[1] = b;
-    }
-
     function deployAuthenticatedPool(uint256 handlerId, uint256 gaugeIndex)
         internal
         returns (address pool, address gauge, address lp)
@@ -195,13 +186,11 @@ contract AdaptersTest is TestBase {
         lp = address(new MockERC20(18));
         pool = address(new MockPool());
         gauge = address(new MockGauge(lp));
-        registry.setPool(pool, handlerId, lp, _coins(address(new MockERC20(18)), address(new MockERC20(18))), 2);
-        registry.setGauge(pool, handlerId, gaugeIndex, gauge, 0);
     }
 
-    function listPaid(address pool, address gauge, uint256 gaugeIndex, uint256 handlerId) internal {
+    function listPaid(address pool, address gauge) internal {
         vm.prank(payer);
-        lister.listGauge(pool, gauge, gaugeIndex, handlerId);
+        lister.listGauge(gauge);
     }
 
     /// @dev Kill the gauge for settlement via its admin-side flag (A2):
@@ -553,7 +542,7 @@ contract AdaptersTest is TestBase {
 
     function test_Adapter_VoteMarketExactPullRecordedCampaignParams() public {
         (address pool, address gauge,) = deployAuthenticatedPool(0, 0);
-        listPaid(pool, gauge, 0, 0);
+        listPaid(pool, gauge);
         uint256 listerBefore = token.balanceOf(address(lister));
         uint256 floatBefore = address(vmAdapter).balance;
 
@@ -634,7 +623,7 @@ contract AdaptersTest is TestBase {
         vm.prank(adapterManager);
         vmAdapter.setGasSettings(CREATION_GAS, BLACKLIST_GAS, 1 ether); // absurd pricing
         (address pool, address gauge,) = deployAuthenticatedPool(1, 1);
-        listPaid(pool, gauge, 1, 1);
+        listPaid(pool, gauge);
         vm.warp(T0 + WEEK);
         vm.expectRevert(VoteMarketAdapter.InsufficientEth.selector);
         lister.checkpoint(gauge);
@@ -1215,7 +1204,7 @@ contract AdaptersTest is TestBase {
 
     function test_Adapter_EndToEndFourQuartersSettleViaCheckpoint() public {
         (address pool, address gauge,) = deployAuthenticatedPool(0, 0);
-        listPaid(pool, gauge, 0, 0);
+        listPaid(pool, gauge);
         uint256 floatBefore = address(vmAdapter).balance;
 
         for (uint256 q = 1; q <= 4; ++q) {
@@ -1278,7 +1267,7 @@ contract AdaptersTest is TestBase {
         // separate fresh gauge so counts here stay exact).
         (address pool2, address gauge2,) = deployAuthenticatedPool(2, 2);
         vm.warp(T0 + 4 * WEEK);
-        listPaid(pool2, gauge2, 2, 2);
+        listPaid(pool2, gauge2);
         vm.warp(T0 + 5 * WEEK);
         votiumMock.setActiveRound(6);
         vm.recordLogs();
@@ -1311,7 +1300,7 @@ contract AdaptersTest is TestBase {
 
     function test_Adapter_ConfiscationMidCatchUpWithRealAdapters() public {
         (address pool, address gauge,) = deployAuthenticatedPool(0, 0);
-        listPaid(pool, gauge, 0, 0);
+        listPaid(pool, gauge);
         vm.warp(T0 + WEEK);
         lister.checkpoint(gauge);
         assertEq(votiumMock.incentiveCount(), 1, "quarter one funded");
@@ -1358,7 +1347,6 @@ contract AdaptersTest is TestBase {
             address(token),
             address(k.controller),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(va_), address(vma_), bps),
             address(new AlwaysTrueTrustedValidator())
         );
@@ -1404,7 +1392,7 @@ contract AdaptersTest is TestBase {
 
         vm.prank(payer);
         vm.expectRevert(abi.encodeWithSelector(CurveGaugeLister.PlatformNotReady.selector, badPlatform));
-        k.lister.listGauge(pool, gauge, 0, 0);
+        k.lister.listGauge(gauge);
 
         _h01AssertUnchanged(k, va_, vma_, pre);
         CurveGaugeLister.Listing memory rec = k.lister.getListing(gauge);
@@ -1456,7 +1444,7 @@ contract AdaptersTest is TestBase {
         uint256 incentives = votiumMock.incentiveCount();
         uint256 campaigns = crmMock.campaignCount();
         vm.prank(payer);
-        k.lister.listGauge(pool, gauge, 0, 0);
+        k.lister.listGauge(gauge);
         assertEq(token.balanceOf(payer), payerBal - FEE, "H01 success: exact fee paid");
         assertEq(token.balanceOf(address(k.lister)), FEE, "H01 success: escrow custody");
         assertEq(k.lister.totalEscrow(), FEE, "H01 success: liability recorded");
@@ -1607,5 +1595,123 @@ contract AdaptersTest is TestBase {
         assertEq(crmMock.ethPaid(), ethPaid + REQUIRED_ETH, "control pays exactly one bridge value");
         assertEq(address(victim).balance, float - REQUIRED_ETH, "control spends exactly the bridge value");
         assertEq(token.balanceOf(address(attacker)), attackerTok - QUARTER, "control pulls exactly the amount");
+    }
+
+    // ---------------------------------------------------------------
+    // HYBRID3 §7.1 / H3-W01 birth: whitelist reality, launch posture and
+    // prospective flip.
+    // ---------------------------------------------------------------
+
+    /// @notice H3-W01 launch-config witness. Cells: (1) an adapter bound to
+    /// THIS lister is NOT whitelist evidence — with the CRM platform
+    /// unwhitelisted, a positive-share VoteMarket quarter fails at the real
+    /// campaign guard while the fully bound adapter stays inert-safe; (2) a
+    /// failed mixed checkpoint rolls back the complete earlier votium leg of
+    /// the SAME transaction: exact pre-state at all four spend edges, zero
+    /// allowances everywhere (never a manufactured success), no receipt, no
+    /// liability movement; (3) the recommended 100/0 launch split never
+    /// calls the bridge while the whitelist is false — the zero-share side
+    /// is never read, called or approved; (4) a prospective flip changes
+    /// ONLY future configuration: the old 100/0 record keeps its frozen
+    /// endpoints, split, listedAt/expiryAt and routes 100/0 after the flip,
+    /// while a post-flip quarter of a mixed record funds both real venues.
+    /// Simulated whitelist states are fixture controls, never a claim of
+    /// current live readiness.
+    function test_H3_WhitelistFailureAndProspectiveFlip() public {
+        // Recommended launch posture: Votium-only, and the observed CURRENT
+        // CRM state is unwhitelisted for the immutable destination.
+        vm.prank(daoOwner);
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votiumAdapter), address(0), 10_000));
+        crmMock.setPlatformWhitelist(VM_L2, false);
+        assertEq(vmAdapter.lister(), address(lister), "vm adapter IS bound to this lister");
+        assertFalse(crmMock.whitelistedPlatforms(VM_L2), "binding does not imply whitelist");
+
+        (address pool1, address gauge1,) = deployAuthenticatedPool(3, 3);
+        listPaid(pool1, gauge1);
+        CurveGaugeLister.Listing memory rec1 = lister.getListing(gauge1);
+        assertEq(uint256(rec1.votiumBps), 10_000, "old record frozen 100/0");
+        assertEq(rec1.voteMarket, address(0), "old record zero-share endpoint is zero");
+        // Anchors were stamped from the actual listing block.timestamp T0.
+        assertEq(rec1.listedAt, T0, "listedAt is the actual listing timestamp");
+        assertEq(rec1.listingEpoch, T0, "Thursday anchor");
+        assertEq(rec1.expiryAt, T0 + 12 * WEEK, "expiry anchor at actual+12 weeks");
+
+        // First quarter of the 100/0 record: no CRM call exists even though
+        // the platform is unwhitelisted — the bridge lane is never entered.
+        vm.warp(T0 + WEEK);
+        lister.checkpoint(gauge1);
+        assertEq(token.balanceOf(address(votiumMock)), QUARTER, "100/0 gross quarter reaches Votium only");
+        assertEq(crmMock.campaignCount(), 0, "100/0 never calls the bridge");
+        assertEq(token.balanceOf(address(crmMock)), 0, "zero-share venue untouched");
+        assertEq(token.balanceOf(address(vmAdapter)), 0, "zero-share adapter never funded");
+        assertEq(token.allowance(address(lister), address(vmAdapter)), 0, "zero-share never approved");
+        assertEq(token.balanceOf(address(lister)), FEE - QUARTER, "exact core debit");
+        assertEq(lister.totalEscrow(), FEE - QUARTER, "liability tracks release");
+
+        // Prospective mixed staging while the whitelist is STILL false:
+        // both adapters are bound, admission itself is not the venue gate,
+        // so a second record is admitted under the new split...
+        vm.prank(daoOwner);
+        lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(votiumAdapter), address(vmAdapter), 5000));
+        (address pool2, address gauge2,) = deployAuthenticatedPool(4, 4);
+        listPaid(pool2, gauge2);
+
+        // ...but a positive-share settlement FAILS CLOSED at the real
+        // whitelist guard, and the whole transaction — including the
+        // complete earlier Votium leg — rolls back.
+        vm.warp(T0 + 2 * WEEK);
+        vm.expectRevert(MockCampaignRemoteManager.UnknownPlatform.selector);
+        lister.checkpoint(gauge2);
+        assertEq(token.balanceOf(address(lister)), 2 * FEE - QUARTER, "failed mixed quarter: full core rollback");
+        assertEq(lister.totalEscrow(), 2 * FEE - QUARTER, "failed mixed quarter: liability unmoved");
+        assertEq(token.balanceOf(address(votiumMock)), QUARTER, "failed mixed quarter: earlier leg rolled back");
+        assertEq(crmMock.campaignCount(), 0, "failed mixed quarter: no campaign");
+        assertEq(token.balanceOf(address(votiumAdapter)), 0, "votium adapter returned to baseline");
+        assertEq(token.balanceOf(address(vmAdapter)), 0, "votemarket adapter never funded");
+        // Complete pre/post allowance equality (normally zero) — NOT a
+        // manufactured success at any of the four spending edges.
+        assertEq(token.allowance(address(lister), address(votiumAdapter)), 0, "edge 1 clean after revert");
+        assertEq(token.allowance(address(lister), address(vmAdapter)), 0, "edge 2 clean after revert");
+        assertEq(token.allowance(address(votiumAdapter), address(votiumMock)), 0, "edge 3 clean after revert");
+        assertEq(token.allowance(address(vmAdapter), address(crmMock)), 0, "edge 4 clean after revert");
+        CurveGaugeLister.Listing memory r2fail = lister.getListing(gauge2);
+        assertEq(uint256(r2fail.epochsReleased), 0, "failed attempt funded nothing");
+        assertEq(r2fail.remaining, FEE, "failed attempt kept full liability");
+        assertEq(uint256(r2fail.status), uint256(CurveGaugeLister.Status.Active), "failed attempt not terminal");
+
+        // Prospective restoration (fixture control, disclosed): observe the
+        // flip, then the SAME due mixed quarter succeeds through both real
+        // venues with all four spend edges returning to zero.
+        crmMock.setPlatformWhitelist(VM_L2, true);
+        assertTrue(crmMock.whitelistedPlatforms(VM_L2), "prospective restoration observed");
+        lister.checkpoint(gauge2);
+        assertEq(crmMock.campaignCount(), 1, "mixed quarter records one campaign");
+        assertEq(token.balanceOf(address(crmMock)), QUARTER / 2, "VoteMarket leg funded exactly");
+        assertEq(token.balanceOf(address(votiumMock)), QUARTER + QUARTER / 2, "Votium leg funded exactly");
+        assertEq(token.balanceOf(address(lister)), 2 * FEE - 2 * QUARTER, "exact combined core debit");
+        assertEq(lister.totalEscrow(), 2 * FEE - 2 * QUARTER, "liability moved once");
+        assertEq(token.allowance(address(lister), address(votiumAdapter)), 0, "edge 1 zero after success");
+        assertEq(token.allowance(address(lister), address(vmAdapter)), 0, "edge 2 zero after success");
+        assertEq(token.allowance(address(votiumAdapter), address(votiumMock)), 0, "edge 3 zero after success");
+        assertEq(token.allowance(address(vmAdapter), address(crmMock)), 0, "edge 4 zero after success");
+
+        // Old snapshot separation: the pre-flip 100/0 record still routes
+        // 100/0 after the flip — its quarter never touches the bridge, and
+        // its clocks never move.
+        lister.checkpoint(gauge1);
+        assertEq(crmMock.campaignCount(), 1, "old record never reaches the bridge after the flip");
+        assertEq(
+            token.balanceOf(address(votiumMock)), 2 * QUARTER + QUARTER / 2, "old record pays full gross to Votium"
+        );
+        CurveGaugeLister.Listing memory rec1b = lister.getListing(gauge1);
+        assertEq(rec1b.listedAt, T0, "listedAt frozen through the prospective flip");
+        assertEq(rec1b.expiryAt, T0 + 12 * WEEK, "expiry anchor frozen through the prospective flip");
+        assertEq(rec1b.listingEpoch, T0, "maturity anchor frozen through the prospective flip");
+        assertEq(uint256(rec1b.votiumBps), 10_000, "old split frozen");
+        assertEq(rec1b.voteMarket, address(0), "old endpoints frozen");
+        assertEq(uint256(rec1b.epochsReleased), 2, "old record funded exactly its own quarters");
+        CurveGaugeLister.Listing memory rec2b = lister.getListing(gauge2);
+        assertEq(uint256(rec2b.votiumBps), 5000, "new record carries the flipped split");
+        assertEq(rec2b.voteMarket, address(vmAdapter), "new record carries both endpoints");
     }
 }

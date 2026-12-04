@@ -79,12 +79,11 @@ interface IControllerVenue {
     function change_gauge_weight(address, uint256) external;
 }
 
-/// @dev Real MetaRegistry surface used by admission provenance.
-/// Cross-reference (S26): the six reads here (is_registered, get_lp_token,
-/// get_gauge, get_gauge_type, get_n_coins, get_coins) MUST agree with the
-/// product-declared subset in `contracts/interfaces/ICurveRegistry.sol`.
-/// `get_registry_handlers_from_pool` is observation-only (provenance
-/// evidence, never an admission input).
+/// @dev Real MetaRegistry surface kept ONLY as an explanatory historical
+/// observation (HYBRID3 §1.1.4): the production core no longer imports,
+/// calls or configures any registry; these reads are never admission gates
+/// and the candidate's admission authority is the pinned validator's
+/// factory-led reciprocal proof.
 interface IMetaRegistryVenue {
     function is_registered(address, uint256) external view returns (bool);
     function get_lp_token(address, uint256) external view returns (address);
@@ -376,7 +375,8 @@ abstract contract ForkFixture is TestBase {
     bytes32 internal constant T_TRANSFER = keccak256("Transfer(address,address,uint256)");
     bytes32 internal constant T_APPROVAL = keccak256("Approval(address,address,uint256)");
     bytes32 internal constant T_GAUGE_LISTED =
-        keccak256("GaugeListed(address,address,address,int128,uint256,uint256,bool)");
+        keccak256("GaugeListed(address,address,int128,uint256,uint256,uint256,uint256,bool)");
+    bytes32 internal constant T_ESCROW_EXPIRED = keccak256("EscrowExpired(address,address,uint256,uint256)");
     bytes32 internal constant T_QUARTER_RELEASED = keccak256("QuarterReleased(address,uint256,uint256,uint256)");
     bytes32 internal constant T_PLATFORM_DEPOSIT =
         keccak256("PlatformDeposit(address,address,uint256,uint256,uint256,bytes32)");
@@ -501,7 +501,7 @@ abstract contract ForkFixture is TestBase {
 
     function _probeListGaugeRevert(Trio memory t, bytes memory want, string memory label) internal {
         fvm.prank(payer());
-        try t.lister.listGauge(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID) {
+        try t.lister.listGauge(GAUGE_PRIMARY) {
             assertTrue(false, string.concat(label, " (expected revert, call succeeded)"));
         } catch (bytes memory rd) {
             _assertBytesEq(rd, want, label);
@@ -651,7 +651,6 @@ abstract contract ForkFixture is TestBase {
             CRVUSD,
             CONTROLLER,
             FEEDIST,
-            CurveGaugeLister.AdmissionConfig(METAREGISTRY, 8),
             CurveGaugeLister.PlatformConfig(address(t.va), address(t.vma), votiumBps),
             TRUSTED_VALIDATOR
         );
@@ -757,7 +756,7 @@ abstract contract ForkFixture is TestBase {
         _approveFee(t);
         _activatePaidAdmission(t);
         fvm.prank(payer());
-        t.lister.listGauge(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID);
+        t.lister.listGauge(GAUGE_PRIMARY);
     }
 
     // ------------------------------------------------------------------

@@ -52,7 +52,8 @@ abstract contract ForkAdmissionSpec is ForkFixture {
         assertEq(t.lister.totalEscrow(), 0, "escrow untouched");
         CurveGaugeLister.Listing memory ghost = t.lister.getListing(GAUGE_PRIMARY);
         assertEq(uint256(ghost.status), 0, "no record written");
-        assertEq(ghost.pool, address(0), "record pool zero");
+        assertEq(ghost.listedAt, 0, "record listedAt zero");
+        assertEq(ghost.expiryAt, 0, "record expiry zero");
         assertEq(ghost.deposited, 0, "record deposited zero");
         assertEq(uint256(int256(IControllerVenue(CONTROLLER).n_gauges())), nGaugesBefore, "count untouched");
 
@@ -79,7 +80,7 @@ abstract contract ForkAdmissionSpec is ForkFixture {
         fvm.expectCall(CONTROLLER, abi.encodeCall(IControllerVenue.add_gauge, (GAUGE_PRIMARY, DERIVED_TYPE, 0)));
         fvm.recordLogs();
         fvm.prank(payer());
-        t.lister.listGauge(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID);
+        t.lister.listGauge(GAUGE_PRIMARY);
         FVm.Log[] memory logs = fvm.getRecordedLogs();
 
         // Raw NewGauge from the real controller: all three params non-indexed.
@@ -126,7 +127,7 @@ abstract contract ForkAdmissionSpec is ForkFixture {
         fvm.expectCall(CONTROLLER, abi.encodeCall(IControllerVenue.add_gauge, (GAUGE_PRIMARY, DERIVED_TYPE, 0)));
         fvm.recordLogs();
         fvm.prank(payer());
-        t.lister.listGauge(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID);
+        t.lister.listGauge(GAUGE_PRIMARY);
         FVm.Log[] memory logs = fvm.getRecordedLogs();
 
         // Exact fee debits/credits, nothing else moved.
@@ -150,12 +151,11 @@ abstract contract ForkAdmissionSpec is ForkFixture {
 
         // Complete Active Listing snapshot.
         CurveGaugeLister.Listing memory rec = t.lister.getListing(GAUGE_PRIMARY);
-        assertEq(rec.pool, POOL_PRIMARY, "record pool");
-        assertEq(rec.lpToken, POOL_PRIMARY, "record LP");
         assertEq(rec.payer, payer(), "record payer");
-        assertEq(rec.admissionRegistry, METAREGISTRY, "record registry");
-        _assertI128Eq(rec.gaugeType, int128(0), "record type");
-        assertEq(rec.listingEpoch, LISTING_EPOCH, "record L");
+        _assertI128Eq(rec.gaugeType, int128(0), "record fixed lister type 0");
+        assertEq(rec.listedAt, FORK_TIMESTAMP, "record listedAt is the actual listing block timestamp");
+        assertEq(rec.listingEpoch, LISTING_EPOCH, "record L (floored listedAt)");
+        assertEq(rec.expiryAt, FORK_TIMESTAMP + 12 * WEEK, "record expiry = actual+12w");
         assertEq(uint256(rec.status), 1, "status Active");
         assertEq(uint256(rec.epochsReleased), 0, "epochs 0");
         assertEq(rec.deposited, FEE, "deposited FEE");
@@ -167,22 +167,24 @@ abstract contract ForkAdmissionSpec is ForkFixture {
         assertEq(uint256(rec.votiumBps), 10_000, "platform snapshot split");
         _assertLedger(t, GAUGE_PRIMARY, 0, false);
 
-        // GaugeListed decoded (3 indexed: gauge, pool, payer; data: type,
-        // listingEpoch, fee, daoExempt); payer allowance consumed to zero.
+        // GaugeListed decoded (2 indexed: gauge, payer; data: type,
+        // listedAt, listingEpoch, expiryAt, fee, daoExempt); payer allowance
+        // consumed to zero.
         assertEq(_countLogs(logs, address(t.lister), T_GAUGE_LISTED), 1, "one GaugeListed");
         bool listedSeen;
         for (uint256 i = 0; i < logs.length; ++i) {
             if (
-                logs[i].emitter == address(t.lister) && logs[i].topics.length == 4
+                logs[i].emitter == address(t.lister) && logs[i].topics.length == 3
                     && logs[i].topics[0] == T_GAUGE_LISTED
             ) {
                 assertEq(address(uint160(uint256(logs[i].topics[1]))), GAUGE_PRIMARY, "GaugeListed gauge");
-                assertEq(address(uint160(uint256(logs[i].topics[2]))), POOL_PRIMARY, "GaugeListed pool");
-                assertEq(address(uint160(uint256(logs[i].topics[3]))), payer(), "GaugeListed payer");
-                (int128 ty, uint256 lep, uint256 f, bool daoExempt) =
-                    abi.decode(logs[i].data, (int128, uint256, uint256, bool));
+                assertEq(address(uint160(uint256(logs[i].topics[2]))), payer(), "GaugeListed payer");
+                (int128 ty, uint256 lat, uint256 lep, uint256 exp, uint256 f, bool daoExempt) =
+                    abi.decode(logs[i].data, (int128, uint256, uint256, uint256, uint256, bool));
                 _assertI128Eq(ty, int128(0), "GaugeListed type");
+                assertEq(lat, FORK_TIMESTAMP, "GaugeListed listedAt");
                 assertEq(lep, LISTING_EPOCH, "GaugeListed listing epoch");
+                assertEq(exp, FORK_TIMESTAMP + 12 * WEEK, "GaugeListed expiryAt");
                 assertEq(f, FEE, "GaugeListed fee");
                 assertFalse(daoExempt, "paid not daoExempt");
                 listedSeen = true;
@@ -210,7 +212,7 @@ abstract contract ForkAdmissionSpec is ForkFixture {
 
         fvm.recordLogs();
         fvm.prank(DAO);
-        t.lister.listGaugeNoEscrow(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID, 0);
+        t.lister.listGaugeNoEscrow(GAUGE_PRIMARY, 0);
         assertEq(_countLogs(fvm.getRecordedLogs(), CRVUSD, T_TRANSFER), 0, "no token movement");
         assertEq(IErc20Venue(CRVUSD).balanceOf(DAO), daoCrvBefore, "owner balance unchanged");
         assertEq(IErc20Venue(CRVUSD).allowance(DAO, address(t.lister)), 0, "owner allowance still zero");
@@ -222,6 +224,8 @@ abstract contract ForkAdmissionSpec is ForkFixture {
         CurveGaugeLister.Listing memory rec = t.lister.getListing(GAUGE_PRIMARY);
         assertEq(uint256(rec.status), 4, "DaoExempt");
         assertEq(rec.payer, address(0), "payer zero");
+        assertEq(rec.listedAt, FORK_TIMESTAMP, "Dao-free actual listedAt");
+        assertEq(rec.expiryAt, 0, "Dao-free never expires");
         assertEq(rec.deposited, 0, "deposited zero");
         assertEq(rec.remaining, 0, "remaining zero");
         assertEq(rec.released, 0, "released zero");

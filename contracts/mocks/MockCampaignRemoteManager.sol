@@ -84,6 +84,16 @@ contract MockCampaignRemoteManager is ICampaignRemoteManager {
         return _whitelistedPlatforms[platform];
     }
 
+    /// @notice HYBRID3 launch-gate fixture control (test-only, unrestricted
+    /// like every other mock setter): flip the platform whitelist at runtime
+    /// to model the observed current-state rejection and a prospective
+    /// restoration/revocation. Mirrors the real manager's owner-gated
+    /// setPlatformWhitelist entry; is NOT a production authority claim.
+    function setPlatformWhitelist(address platform, bool whitelisted) external {
+        _whitelistedPlatforms[platform] = whitelisted;
+        emit PlatformWhitelistUpdated(platform, whitelisted);
+    }
+
     /// @inheritdoc ICampaignRemoteManager
     function createCampaign(
         CampaignCreationParams calldata params,

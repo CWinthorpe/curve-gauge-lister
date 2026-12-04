@@ -9,7 +9,9 @@ import {
     ITokenFactoryVenue,
     ICcipAdapterVenue,
     IRouterVenue,
-    IErc20Venue
+    IErc20Venue,
+    IControllerVenue,
+    ILaPosteVenue
 } from "./ForkFixture.sol";
 import {CurveGaugeLister} from "../../contracts/CurveGaugeLister.sol";
 import {VoteMarketAdapter} from "../../contracts/adapters/VoteMarketAdapter.sol";
@@ -393,10 +395,19 @@ abstract contract ForkVoteMarketSpec is ForkFixture {
     // 14
     // ------------------------------------------------------------------
 
-    /// @dev §7.14 Real CRM guards: wrong source chain and non-whitelisted
-    /// platform each revert the full mixed checkpoint with zero side effects.
-    function test_Fork_RealCRMRejectsWrongChainAndUnlistedPlatform() public {
-        // Subcase A: fork execution chain 31337 for the first call only.
+    /// @dev §7.14 retained negatives + HYBRID3 §8.3 rewrite (was
+    /// test_Fork_RealCRMRejectsWrongChainAndUnlistedPlatform): keep the real
+    /// wrong-source-chain and real unwhitelisted-platform rejections with
+    /// complete rollback; prove the recommended 100/0 launch posture needs NO
+    /// CRM call at all; and prove old/new snapshot separation on a
+    /// prospective in-place flip (the SAME lister; old frozen 100/0 record
+    /// vs new 6500 record). The alt-destination subcase is a PROVEN-ABSENT
+    /// real destination, disclosed as such — never a simulated whitelist
+    /// edit, and never a claim of current live VoteMarket readiness for the
+    /// primary destination beyond what the real CRM answers at this pin.
+    function test_Fork_H3_WhitelistLaunchAndProspectiveFlip() public {
+        // Subcase A: fork execution chain 31337 for the first call only
+        // (retained real negative).
         Trio memory t = _seedStandard(6500);
         _topUpVm(t, FIXTURE_ETH_FLOAT);
         _proveCrmFacts(t.vma); // once per freshly initialized VM fixture
@@ -419,8 +430,8 @@ abstract contract ForkVoteMarketSpec is ForkFixture {
         _proveCampaignQuarter(t, 875e18, _maturity(0), 1, 136, 1625e18);
         assertEq(IVotiumVenue(VOTIUM).incentivesLength(136, GAUGE_PRIMARY), beforeA.len136 + 1, "votium funded once");
 
-        // Subcase B: adapter bound to a destination proven absent from the
-        // real whitelist (no whitelist edits).
+        // Subcase B: adapter bound to a destination PROVEN ABSENT from the
+        // real whitelist (retained real negative; no whitelist edits).
         _freshFork();
         assertFalse(ICrmmVenue(CRM).whitelistedPlatforms(ALT_DESTINATION), "alt destination absent");
         assertTrue(ALT_DESTINATION != address(0), "alt destination nonzero");
@@ -432,7 +443,7 @@ abstract contract ForkVoteMarketSpec is ForkFixture {
         // S05: explicit final activation before the positive listing.
         _activatePaidAdmission(t2);
         fvm.prank(payer());
-        t2.lister.listGauge(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID);
+        t2.lister.listGauge(GAUGE_PRIMARY);
         _topUpVm(t2, FIXTURE_ETH_FLOAT);
         fvm.warp(_maturity(0));
         Snap memory beforeB = _snap(t2);
@@ -447,12 +458,73 @@ abstract contract ForkVoteMarketSpec is ForkFixture {
         assertEq(IVotiumVenue(VOTIUM).incentivesLength(136, GAUGE_PRIMARY), beforeB.len136, "no first-venue residue");
         assertEq(address(t2.vma).balance, beforeB.vmaEth, "float preserved");
 
-        // Positive control: fresh correctly pinned deployment succeeds.
+        // Subcase C — launch posture + prospective flip on ONE lister (§8.3
+        // cell): the recommended 100/0 launch listing, then an in-place
+        // setPlatformConfig to 6500, then a new root-family listing under
+        // the flipped defaults. The old record keeps its frozen split and
+        // clocks; the zero-share CRM path is never entered.
         _freshFork();
-        Trio memory t3 = _seedStandard(6500);
-        _topUpVm(t3, FIXTURE_ETH_FLOAT);
-        _proveCrmFacts(t3.vma); // once per freshly initialized VM fixture
+        Trio memory t3 = _deployTrio(10_000);
+        _seat(t3.lister);
+        _fundPayer(payer(), 2);
+        fvm.prank(payer());
+        IErc20Venue(CRVUSD).approve(address(t3.lister), 2 * FEE);
+        _activatePaidAdmission(t3);
+        fvm.prank(payer());
+        t3.lister.listGauge(GAUGE_PRIMARY); // frozen 100/0 launch record
+        _topUpVm(t3, FIXTURE_ETH_FLOAT); // funded for the future mixed leg
+
+        CurveGaugeLister.Listing memory rec1 = t3.lister.getListing(GAUGE_PRIMARY);
+        assertEq(uint256(rec1.votiumBps), 10_000, "launch record frozen 100/0");
+
+        // Prospective in-place flip for FUTURE listings only (same L).
+        fvm.prank(DAO);
+        t3.lister.setPlatformConfig(CurveGaugeLister.PlatformConfig(address(t3.va), address(t3.vma), 6500));
+
+        // New record at the flipped defaults: the §3.5 root-family gauge
+        // (live root, factory-attested; admitted at the fixed type 0).
+        address rootGauge = 0x4eD2ea51f31e226567D63cf009051E6e81c0aF97;
+        try IControllerVenue(CONTROLLER).gauge_types(rootGauge) returns (int128 preTy) {
+            preTy;
+            assertTrue(false, "root candidate must be absent before admission");
+        } catch (bytes memory ret) {
+            assertEq(uint256(ret.length), 0, "root candidate absence is an empty revert");
+        }
+        fvm.prank(payer());
+        t3.lister.listGauge(rootGauge);
+        CurveGaugeLister.Listing memory rec2 = t3.lister.getListing(rootGauge);
+        assertEq(uint256(rec2.votiumBps), 6500, "new record uses the flipped split");
+        assertEq(rec2.gaugeType, int128(0), "new root-family record at fixed type 0");
+
+        // Old 100/0 quarter at maturity: Votium only, zero CRM/bridge entry.
         fvm.warp(_maturity(0));
-        _proveCampaignQuarter(t3, 875e18, _maturity(0), 1, 136, 1625e18);
+        uint256 nonceBefore = ILaPosteVenue(LA_POSTE).sentNonces(VM_DEST_CHAIN_ID);
+        uint256 tfBefore = IErc20Venue(CRVUSD).balanceOf(TOKEN_FACTORY);
+        (uint256 released1,) = t3.lister.checkpoint(GAUGE_PRIMARY);
+        assertEq(released1, QUARTER, "launch record releases its quarter");
+        assertEq(t3.vma.depositCount(), 0, "100/0 never touched the CRM path");
+        assertEq(ILaPosteVenue(LA_POSTE).sentNonces(VM_DEST_CHAIN_ID), nonceBefore, "no bridge message");
+        assertEq(IErc20Venue(CRVUSD).balanceOf(CRM), 0, "CRM unfunded by the zero-share leg");
+
+        // New mixed record's quarter funds BOTH real legs under the flipped
+        // defaults (real whitelist for the primary destination holds).
+        (uint256 released2,) = t3.lister.checkpoint(rootGauge);
+        assertEq(released2, QUARTER, "flipped record releases its quarter");
+        assertEq(t3.vma.depositCount(), 1, "new record used the mixed split");
+        assertEq(ILaPosteVenue(LA_POSTE).sentNonces(VM_DEST_CHAIN_ID), nonceBefore + 1, "one bridge message");
+        assertEq(
+            IErc20Venue(CRVUSD).balanceOf(TOKEN_FACTORY) - tfBefore,
+            QUARTER - (QUARTER * 6500) / 10_000,
+            "bridge TokenFactory custody locked the VM gross"
+        );
+
+        // Old snapshot separation is permanent: same clocks, same split.
+        CurveGaugeLister.Listing memory rec1b = t3.lister.getListing(GAUGE_PRIMARY);
+        assertEq(rec1b.listedAt, rec1.listedAt, "old listedAt frozen through the flip");
+        assertEq(rec1b.expiryAt, rec1.listedAt + 12 * WEEK, "old expiry frozen through the flip");
+        assertEq(uint256(rec1b.votiumBps), 10_000, "old split frozen through the flip");
+        assertEq(rec1b.voteMarket, rec1.voteMarket, "old endpoints frozen");
+        assertEq(rec1b.epochsReleased, 1, "old record advanced only its own quarter");
+        assertEq(t3.lister.getListing(rootGauge).epochsReleased, 1, "new record funded its own quarter");
     }
 }

@@ -45,20 +45,24 @@ contract NoSelectorValidator {
 }
 
 /// @title TrustedFactoryModel
-/// @notice FIXTURE model of a Curve factory exposing the reciprocal lookup
-/// the pinned module authenticates against (plan §2.1): `get_gauge(token)`
-/// with per-key revert injection so fault-vs-zero distinctions are
-/// executable. The previously modelled `gauge_for_vault(vault)` and
-/// `is_valid_gauge(gauge)` arms were pruned (S07): no named witness
-/// inventory entry configures method 3 (VAULT) or method 4
-/// (FACTORY_IS_VALID_GAUGE); the exercised reciprocal-proof and
-/// direct-lookup fault controls are retained. Fixture setters are
-/// unrestricted test setup, not production authority.
+/// @notice FIXTURE model of a Curve factory exposing the reciprocal lookups
+/// the pinned module authenticates against (H3-A02): `get_gauge(token)` for
+/// methods 1/2, `gauge_for_vault(vault)` for method 3 and
+/// `is_valid_gauge(gauge)` for method 4, each with per-key fault injection
+/// so fault-vs-zero distinctions are executable. The previously pruned
+/// `gauge_for_vault`/`is_valid_gauge` arms are RESTORED (HYBRID3 §8.1.2):
+/// the new family witnesses have real consumers for methods 3 and 4.
+/// Fixture setters are unrestricted test setup, not production authority.
 contract TrustedFactoryModel {
     error FactoryLookupFailed();
 
     mapping(address => address) private _gauges;
     mapping(address => bool) private _revertGetGauge;
+    mapping(address => address) private _vaultGauges;
+    mapping(address => bool) private _revertVaultLookup;
+    mapping(address => bool) private _validGauges;
+    mapping(address => bool) private _revertValidRead;
+    bool private _validMalformed;
 
     function setGauge(address token, address gauge) external {
         _gauges[token] = gauge;
@@ -74,33 +78,78 @@ contract TrustedFactoryModel {
         if (_revertGetGauge[token]) revert FactoryLookupFailed();
         return _gauges[token];
     }
+
+    /// @notice Method-3 (VAULT) reciprocal arm: binds a lending vault to its
+    /// gauge. Zero means "no gauge for this vault" (rejection), a reversion
+    /// is a read fault the validator collapses to false.
+    function setGaugeForVault(address vault, address gauge) external {
+        _vaultGauges[vault] = gauge;
+    }
+
+    function setVaultLookupRevert(address vault, bool enabled) external {
+        _revertVaultLookup[vault] = enabled;
+    }
+
+    function gauge_for_vault(address vault) external view returns (address) {
+        if (_revertVaultLookup[vault]) revert FactoryLookupFailed();
+        return _vaultGauges[vault];
+    }
+
+    /// @notice Method-4 (FACTORY_IS_VALID_GAUGE) attestation arm: the
+    /// selected root factory's own attestation of the gauge. Malformed mode
+    /// returns a 31-byte truncated word; the module must treat anything but
+    /// canonical true as rejection.
+    function setValidGauge(address gauge, bool valid) external {
+        _validGauges[gauge] = valid;
+    }
+
+    function setValidReadRevert(address gauge, bool enabled) external {
+        _revertValidRead[gauge] = enabled;
+    }
+
+    function setValidMalformed(bool enabled) external {
+        _validMalformed = enabled;
+    }
+
+    function is_valid_gauge(address gauge) external view returns (bool) {
+        if (_revertValidRead[gauge]) revert FactoryLookupFailed();
+        if (_validMalformed) {
+            uint256 value = _validGauges[gauge] ? 1 : 0;
+            assembly {
+                mstore(0, value)
+                return(1, 31)
+            }
+        }
+        return _validGauges[gauge];
+    }
 }
 
 /// @title GaugeValidationModuleModel
-/// @notice FIXTURE model of the two exercised GaugeValidationModuleV1
-/// reciprocal proofs (plan §2.1): (1) DIRECT_LP and (2) DIRECT_OR_POOL_LP
-/// with the strict successful-zero-only minter fallback. The idle (3) VAULT
-/// and (4) FACTORY_IS_VALID_GAUGE arms are pruned (S07, against the named
-/// witness inventory); an unsupported method still resolves to false. A
-/// failed/malformed first lookup NEVER permits fallback.
-/// @dev CX-MOCK-PRUNE: the module-level `fault` seam was removed with its
-/// only writer — no retained witness in the bound inventory configures it
-/// (the validator model's own top-level fault menu and the factory
-/// direct-lookup faults remain the exercised fault controls). An
-/// unsupported method still resolves to false. A failed/malformed first
-/// lookup NEVER permits fallback.
+/// @notice FIXTURE model of the four GaugeValidationModuleV1 reciprocal
+/// proofs (H3-A02): (1) DIRECT_LP, (2) DIRECT_OR_POOL_LP with the strict
+/// successful-zero-only minter fallback, (3) VAULT (nonzero reported
+/// LP/vault plus the reciprocal `gauge_for_vault` binding) and (4)
+/// FACTORY_IS_VALID_GAUGE (canonical-true factory attestation, with NO
+/// lp_token()/child_gauge()/pool/L2 dependency). The pruned method 3/4 arms
+/// are RESTORED (HYBRID3 §8.1.2). A failed/malformed method-2 first lookup
+/// NEVER permits fallback; underlying read faults propagate to the
+/// validator's collapse-to-false catch.
 contract GaugeValidationModuleModel {
     function validateGauge(address gauge, address factory, uint8 method) external view returns (bool) {
-        address lp = IFactoryGaugeLike(gauge).lp_token();
-        if (method == 1) {
-            // DIRECT_LP: the factory's reverse association must equal the
-            // candidate. A lookup fault propagates to the validator catch.
-            return TrustedFactoryModel(factory).get_gauge(lp) == gauge;
-        }
-        if (method == 2) {
+        if (method == 1 || method == 2) {
+            // The LP read is family-specific: only methods 1/2 touch it. A
+            // reverting LP read propagates to the validator catch (never a
+            // silent false-positive path).
+            address lp = IFactoryGaugeLike(gauge).lp_token();
+            if (lp == address(0)) return false; // LP-only methods require a nonzero reported LP
+            if (method == 1) {
+                // DIRECT_LP: the factory's reverse association must equal the
+                // candidate. A lookup fault propagates to the validator catch.
+                return TrustedFactoryModel(factory).get_gauge(lp) == gauge;
+            }
             // DIRECT_OR_POOL_LP: a successful NONZERO first response must
             // equal the candidate; ONLY a successful ZERO response permits
-            // lp.minter() -> pool -> get_gauge(pool).
+            // lp.minter() -> pool -> factory.get_gauge(pool).
             (bool ok, bytes memory data) = factory.staticcall(abi.encodeCall(TrustedFactoryModel.get_gauge, (lp)));
             if (!ok || data.length != 32) {
                 return false; // failed/malformed first read: no fallback
@@ -121,9 +170,28 @@ contract GaugeValidationModuleModel {
             }
             return abi.decode(dataP, (uint256)) == uint256(uint160(gauge));
         }
-        // Methods beyond the two exercised reciprocal proofs are unsupported
-        // in this fixture model (S07) and resolve false, like the disabled
-        // method-0 control.
+        if (method == 3) {
+            // VAULT: nonzero gauge.lp_token()->vault, then the reciprocal
+            // gauge_for_vault(vault)==gauge. This binds the lending vault to
+            // its gauge; it does not authenticate a MetaRegistry pool or
+            // reconstruct its AMM's coins.
+            address vault = IFactoryGaugeLike(gauge).lp_token();
+            if (vault == address(0)) return false;
+            return TrustedFactoryModel(factory).gauge_for_vault(vault) == gauge;
+        }
+        if (method == 4) {
+            // FACTORY_IS_VALID_GAUGE: the selected root factory's attestation
+            // scope only. NO lp_token()/child_gauge()/pool/L2 code dependency:
+            // the candidate needs no LP ABI at all on this route. Anything
+            // but canonical true (false, malformed, fault) rejects.
+            (bool ok, bytes memory data) =
+                factory.staticcall(abi.encodeCall(TrustedFactoryModel.is_valid_gauge, (gauge)));
+            if (!ok || data.length != 32) {
+                return false;
+            }
+            return abi.decode(data, (uint256)) == 1;
+        }
+        // Any other method (including 0 = disabled) resolves to false.
         return false;
     }
 }
@@ -242,8 +310,8 @@ contract ConfigurableTrustedValidator {
             return false; // zero factory: rejected
         }
         Policy memory p = _policies[claimedFactory];
-        if (p.module == address(0) || p.method == 0 || p.method > 2) {
-            return false; // no configured policy (S07: menu is the 1/2 arms)
+        if (p.module == address(0) || p.method == 0 || p.method > 4) {
+            return false; // no configured policy / disabled / unsupported method
         }
         try IModuleLike(p.module).validateGauge(gauge, claimedFactory, p.method) returns (bool verdict) {
             return verdict;
@@ -348,8 +416,8 @@ contract FactoryClaimGauge {
 /// @title LegacyLpToken
 /// @notice Distinct-LP fixture: its OWN token contract, separate from the
 /// pool, carrying `minter() -> pool` for the method-2 fallback route
-/// (plan §2.1/§4.1). Keeps the two-crypto legacy shape from relabeling the
-/// LP as the pool.
+/// (H3-A02). Keeps the two-crypto legacy shape from relabeling the LP as
+/// the pool.
 contract LegacyLpToken {
     address public minter;
 
@@ -359,6 +427,43 @@ contract LegacyLpToken {
     // CX-MOCK-PRUNE: the unused `setMinter` fixture setter was removed after
     // confirming no retained witness in the bound inventory calls it; the
     // constructor-established minter keeps the two-crypto legacy shape.
+}
+
+/// @title RootAttestationGauge
+/// @notice Method-4 (root family) gauge fixture: exposes ONLY `factory()`,
+/// `is_killed()` and the fixture setters. It deliberately has NO
+/// `lp_token()`, `child_gauge()`, pool or L2 ABI at all, so the pinned
+/// validator's FACTORY_IS_VALID_GAUGE route and the lister core are both
+/// proven free of any LP accessor requirement on the root path (H3-A02
+/// method 4): a core that still called `lp_token` on every admitted gauge
+/// would hit a missing selector here, not pass silently.
+contract RootAttestationGauge {
+    error FactoryReadFault();
+
+    bool public is_killed;
+    address private _factory;
+    bool private _factoryReadReverts;
+
+    constructor(address factory_) {
+        _factory = factory_;
+    }
+
+    function factory() external view returns (address) {
+        if (_factoryReadReverts) revert FactoryReadFault();
+        return _factory;
+    }
+
+    function setKilled(bool killed) external {
+        is_killed = killed;
+    }
+
+    function setFactory(address factory_) external {
+        _factory = factory_;
+    }
+
+    function setFactoryReadReverts(bool enabled) external {
+        _factoryReadReverts = enabled;
+    }
 }
 
 /// @title PoisonAddController

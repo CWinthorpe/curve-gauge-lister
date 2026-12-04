@@ -6,7 +6,6 @@ import {CurveGaugeLister} from "../contracts/CurveGaugeLister.sol";
 import {MockERC20} from "../contracts/mocks/MockERC20.sol";
 import {MockPool} from "../contracts/mocks/MockPool.sol";
 import {MockGauge} from "../contracts/mocks/MockGauge.sol";
-import {MockCurveRegistry} from "../contracts/mocks/MockCurveRegistry.sol";
 import {MockListingController} from "../contracts/mocks/MockListingController.sol";
 import {MockFeeDistributor} from "../contracts/mocks/MockFeeDistributor.sol";
 import {MockIncentivePlatform} from "../contracts/mocks/MockIncentivePlatform.sol";
@@ -16,6 +15,7 @@ import {
     GaugeValidationModuleModel,
     TrustedFactoryModel,
     FactoryClaimGauge,
+    RootAttestationGauge,
     LegacyLpToken,
     PoisonAddController
 } from "./mocks/TrustedFactoryMocks.sol";
@@ -27,22 +27,26 @@ interface VmEtch {
 }
 
 /// @title TrustedFactoryFixture
-/// @notice No-bounty offline world scaffolding for the eight trusted-factory
-/// trust identities (plans/V1ALIGN-PLAN.md §4; V1ALIGN-WITNESSES.md §2):
-/// generic assertion/fixture helpers transplanted from the retired V2 kit
-/// onto the amended V1 core with the original V1 Listing/event law. Contains
-/// NO test methods and NO product-law assertions — the identities live in
-/// test/TrustedFactory.t.sol, which is the only concrete suite here.
+/// @notice No-bounty offline world scaffolding for the trusted-factory trust
+/// identities on the HYBRID3 core: generic assertion/fixture helpers for the
+/// factory-authenticated admission lane (validator-led reciprocal proof, no
+/// MetaRegistry prerequisite, fixed type 0, actual-timestamp listing with a
+/// fixed twelve-week expiry). Contains NO test methods and NO product-law
+/// assertions — the identities live in test/TrustedFactory.t.sol, which is
+/// the only concrete suite here.
 /// @dev DISCLOSURES:
 ///  * The validator/module/factory fixtures in mocks/TrustedFactoryMocks.sol
 ///    are a LOCAL POLICY MODEL of the pinned GaugeValidator/
-///    GaugeValidationModuleV1 reciprocal-proof semantics — a disclosed
-///    fixture, NOT the deployed validator. Live factory policy semantics are
-///    certified by the two fork identities (fork/TrustedFactory.t.sol), not
-///    by these mocks alone.
+///    GaugeValidationModuleV1 reciprocal-proof semantics (methods 1–4) — a
+///    disclosed fixture, NOT the deployed validator. Live factory policy
+///    semantics are certified by the fork identities (fork/TrustedFactory.t
+///    .sol, fork/GaugeFamilies.t.sol), not by these mocks alone.
 ///  * Fault injection (revert/short/oversized/noncanonical returns, code
 ///    removal, poisoned effects) is disclosed fixture control, never a
 ///    mock-only happy path.
+///  * Historical registry observations are explanatory only and NOT
+///    acceptance gates (spec §3.1); no registry mock participates in
+///    admission anymore.
 abstract contract TrustedFactoryFixture is TestBase {
     VmEtch internal constant vmx = VmEtch(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
 
@@ -53,9 +57,10 @@ abstract contract TrustedFactoryFixture is TestBase {
     uint256 internal constant T0 = 1794441600;
 
     bytes32 internal constant T_GAUGE_LISTED =
-        keccak256("GaugeListed(address,address,address,int128,uint256,uint256,bool)");
+        keccak256("GaugeListed(address,address,int128,uint256,uint256,uint256,uint256,bool)");
     bytes32 internal constant T_QUARTER_RELEASED = keccak256("QuarterReleased(address,uint256,uint256,uint256)");
     bytes32 internal constant T_ESCROW_CONFISCATED = keccak256("EscrowConfiscated(address,address,uint256,uint256)");
+    bytes32 internal constant T_ESCROW_EXPIRED = keccak256("EscrowExpired(address,address,uint256,uint256)");
     bytes32 internal constant T_FEE_CHECKPOINT_RESULT = keccak256("FeeCheckpointResult(bool)");
 
     // ------------------------------- roles --------------------------------
@@ -68,20 +73,15 @@ abstract contract TrustedFactoryFixture is TestBase {
     // ------------------------------ systems -------------------------------
     MockERC20 internal crvUSD;
     MockFeeDistributor internal fd;
-    MockCurveRegistry internal registry;
     MockListingController internal controller;
     MockIncentivePlatform internal votium;
     MockIncentivePlatform internal voteMarket;
 
-    /// @dev Per-suite pool/gauge counter keeps registry keys unique.
-    uint256 internal _nextSlot = 1;
-
     struct Candidate {
-        address pool;
+        address pool; // informational (method-2 minter route); NOT a core input
         address gauge;
-        address lp;
+        address lp; // reported LP (methods 1/2) or lending vault (method 3)
         address factory;
-        uint256 slot;
     }
 
     struct World {
@@ -97,18 +97,16 @@ abstract contract TrustedFactoryFixture is TestBase {
         bytes32 receipt;
     }
 
-    /// @dev The complete observable snapshot surface (V1ALIGN-WITNESSES.md §2
-    /// snapshot port rule): the whole public V1 Listing bound by ONE keccak
-    /// (CX-TRUST: a whole-listing hash removes the manual tuple projection
-    /// without losing any compared field — every already-written candidate
-    /// record field distinguishes the snapshot), totalEscrow observed
-    /// SEPARATELY, ACTOR balance/allowance toward the core, core/FD/venue
-    /// balances, core-to-venue allowances, controller
-    /// membership/type/weight/count and the venue receipt state touched by
-    /// the fixture. The distinct custody, controller, allowance and venue
-    /// observations are retained as separate fields (CX-TRUST). Compared to
-    /// PRE-STATE, never only to zero. Bounty hook fields are dropped as
-    /// authorized; no surviving custody field is.
+    /// @dev The complete observable snapshot surface: the whole public
+    /// HYBRID3 Listing bound by ONE keccak (CX-TRUST: a whole-listing hash
+    /// removes the manual tuple projection without losing any compared
+    /// field — every already-written candidate record field distinguishes
+    /// the snapshot), totalEscrow observed SEPARATELY, ACTOR balance/
+    /// allowance toward the core, core/FD/venue balances, core-to-venue
+    /// allowances, controller membership/type/weight/count and the venue
+    /// receipt state touched by the fixture. The distinct custody,
+    /// controller, allowance and venue observations are retained as separate
+    /// fields (CX-TRUST). Compared to PRE-STATE, never only to zero.
     struct Snap {
         bytes32 listingHash;
         uint256 totalEscrow;
@@ -135,13 +133,13 @@ abstract contract TrustedFactoryFixture is TestBase {
     }
 
     // ---------------------------------------------------------------
-    // world construction (no-bounty V1 wiring)
+    // world construction (no-bounty HYBRID3 wiring)
     // ---------------------------------------------------------------
 
     function setupTrustedWorld() internal {
-        // The amended V1 constructor requires chain 1 (WrongChain FIRST,
-        // V1ALIGN §2.1); forge's offline default is 1 today but pin it
-        // explicitly so the fixtures never depend on a profile default.
+        // The HYBRID3 constructor requires chain 1 (WrongChain FIRST);
+        // forge's offline default is 1 today but pin it explicitly so the
+        // fixtures never depend on a profile default.
         vm.chainId(1);
         daoOwner = actor("daoMultisig");
         controllerDao = actor("controllerDao");
@@ -153,17 +151,16 @@ abstract contract TrustedFactoryFixture is TestBase {
 
         crvUSD = new MockERC20(18);
         fd = new MockFeeDistributor(address(crvUSD), fdAdmin, T0);
-        registry = new MockCurveRegistry();
         controller = new MockListingController(controllerDao, int128(2));
         votium = new MockIncentivePlatform(address(crvUSD));
         voteMarket = new MockIncentivePlatform(address(crvUSD));
     }
 
-    /// @notice Deploy the amended V1 core against explicit dependency
-    /// addresses with a caller-supplied validator. NO seating, NO binding and
-    /// NO unpause (constructor-negative cells exercise the wiring order
-    /// deliberately). The validator is the SEVENTH argument; there is no
-    /// bounty argument.
+    /// @notice Deploy the HYBRID3 core against explicit dependency addresses
+    /// with a caller-supplied validator. NO seating, NO binding and NO
+    /// unpause (constructor-negative cells exercise the wiring order
+    /// deliberately). There is NO admission configuration: the core has no
+    /// registry import, call or config dependency.
     function _deployCore(address controller_, address votium_, address voteMarket_, address validator_)
         internal
         returns (CurveGaugeLister core_)
@@ -173,7 +170,6 @@ abstract contract TrustedFactoryFixture is TestBase {
             address(crvUSD),
             controller_,
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(votium_, voteMarket_, 5000),
             validator_
         );
@@ -181,7 +177,7 @@ abstract contract TrustedFactoryFixture is TestBase {
 
     /// @notice Full honest wiring for a fresh core: seat the controller (via
     /// its DAO), bind both platform mocks, then the owner unpauses after the
-    /// bindings (V1ALIGN §1.3 readiness-backstop discipline).
+    /// bindings (readiness-backstop discipline).
     function _bindAndUnpause(CurveGaugeLister core_, MockListingController ctl, address votium_, address voteMarket_)
         internal
     {
@@ -209,18 +205,13 @@ abstract contract TrustedFactoryFixture is TestBase {
     }
 
     // ---------------------------------------------------------------
-    // candidate fixtures
+    // candidate fixtures (validator-authenticated families; no registry)
     // ---------------------------------------------------------------
 
-    function _coins2() internal returns (address[8] memory c) {
-        c[0] = address(new MockERC20(18));
-        c[1] = address(new MockERC20(18));
-    }
-
-    /// @dev Registry-authenticated pool/gauge from a configured trusted
-    /// factory with the method-1 (DIRECT_LP) reciprocal match. Pool, LP,
-    /// gauge and factory are pairwise distinct so an argument mutant cannot
-    /// pass by collision.
+    /// @dev Factory-authenticated gauge with the method-1 (DIRECT_LP)
+    /// reciprocal match. LP, gauge and factory are pairwise distinct so an
+    /// argument mutant cannot pass by collision. The pool marker is kept
+    /// informational only — the core never sees it.
     function _method1Candidate(ConfigurableTrustedValidator v) internal returns (Candidate memory c) {
         TrustedFactoryModel f = new TrustedFactoryModel();
         GaugeValidationModuleModel m = new GaugeValidationModuleModel();
@@ -230,9 +221,6 @@ abstract contract TrustedFactoryFixture is TestBase {
         c.pool = address(new MockPool());
         c.gauge = address(new FactoryClaimGauge(c.lp, c.factory));
         f.setGauge(c.lp, c.gauge);
-        c.slot = _nextSlot++ % 10;
-        registry.setPool(c.pool, c.slot, c.lp, _coins2(), 2);
-        registry.setGauge(c.pool, c.slot, 0, c.gauge, int128(0));
     }
 
     /// @dev Distinct-LP legacy model: method 2, direct lookup ZERO, then
@@ -246,22 +234,44 @@ abstract contract TrustedFactoryFixture is TestBase {
         c.lp = address(new LegacyLpToken(c.pool));
         c.gauge = address(new FactoryClaimGauge(c.lp, c.factory));
         f.setGauge(c.pool, c.gauge); // reverse proof through the minter route
-        c.slot = _nextSlot++ % 10;
-        registry.setPool(c.pool, c.slot, c.lp, _coins2(), 2);
-        registry.setGauge(c.pool, c.slot, 0, c.gauge, int128(0));
     }
 
-    /// @dev Registry-authenticated pool/gauge whose gauge is a plain
-    /// non-factory MockGauge: it self-asserts nothing (no factory() function
-    /// at all) and no policy exists for it.
+    /// @dev Lending-vault family: method 3 (VAULT). The gauge reports its
+    /// lending vault through the same getter; the reciprocal proof is
+    /// factory.gauge_for_vault(vault)==gauge. No MetaRegistry pool is
+    /// authenticated and no AMM coins are reconstructed (H3-A02).
+    function _vaultCandidate(ConfigurableTrustedValidator v) internal returns (Candidate memory c) {
+        TrustedFactoryModel f = new TrustedFactoryModel();
+        GaugeValidationModuleModel m = new GaugeValidationModuleModel();
+        v.setPolicy(address(f), address(m), 3);
+        c.factory = address(f);
+        c.lp = address(new MockPool()); // the lending vault, reported via lp_token()
+        c.pool = address(0); // deliberately absent: vault reach is in scope
+        c.gauge = address(new FactoryClaimGauge(c.lp, c.factory));
+        f.setGaugeForVault(c.lp, c.gauge);
+    }
+
+    /// @dev Ethereum root-gauge family: method 4 (FACTORY_IS_VALID_GAUGE).
+    /// The candidate has NO LP ABI at all: only the factory's own canonical
+    /// attestation admits it.
+    function _rootCandidate(ConfigurableTrustedValidator v) internal returns (Candidate memory c) {
+        TrustedFactoryModel f = new TrustedFactoryModel();
+        GaugeValidationModuleModel m = new GaugeValidationModuleModel();
+        v.setPolicy(address(f), address(m), 4);
+        c.factory = address(f);
+        c.lp = address(0); // no LP/vault association exists on this route
+        c.pool = address(0);
+        c.gauge = address(new RootAttestationGauge(c.factory));
+        f.setValidGauge(c.gauge, true);
+    }
+
+    /// @dev Plain non-factory gauge: it self-asserts nothing (no factory()
+    /// function at all) and no policy exists for it.
     function _plainCandidate() internal returns (Candidate memory c) {
         c.lp = address(new MockERC20(18));
         c.pool = address(new MockPool());
         c.gauge = address(new MockGauge(c.lp));
         c.factory = address(0);
-        c.slot = _nextSlot++ % 10;
-        registry.setPool(c.pool, c.slot, c.lp, _coins2(), 2);
-        registry.setGauge(c.pool, c.slot, 0, c.gauge, int128(0));
     }
 
     // ---------------------------------------------------------------
@@ -270,8 +280,7 @@ abstract contract TrustedFactoryFixture is TestBase {
 
     function _paidCall(World memory w, address from, Candidate memory c) internal returns (bool ok, bytes memory ret) {
         vm.prank(from);
-        (ok, ret) =
-            address(w.core_).call(abi.encodeCall(CurveGaugeLister.listGauge, (c.pool, c.gauge, uint256(0), c.slot)));
+        (ok, ret) = address(w.core_).call(abi.encodeCall(CurveGaugeLister.listGauge, (c.gauge)));
     }
 
     function _freeCall(World memory w, address from, Candidate memory c, uint256 initialWeight)
@@ -279,10 +288,7 @@ abstract contract TrustedFactoryFixture is TestBase {
         returns (bool ok, bytes memory ret)
     {
         vm.prank(from);
-        (ok, ret) = address(w.core_)
-            .call(
-                abi.encodeCall(CurveGaugeLister.listGaugeNoEscrow, (c.pool, c.gauge, uint256(0), c.slot, initialWeight))
-            );
+        (ok, ret) = address(w.core_).call(abi.encodeCall(CurveGaugeLister.listGaugeNoEscrow, (c.gauge, initialWeight)));
     }
 
     function _wantUntrusted(address gauge) internal pure returns (bytes memory) {
@@ -326,8 +332,8 @@ abstract contract TrustedFactoryFixture is TestBase {
     }
 
     /// @dev Actor-parameterized snapshot: the payer-side balance/allowance
-    /// rows track the ACTUAL actor of the exercised call (V1ALIGN-WITNESSES
-    /// §2 snapshot port rule), never a fixed unrelated payer.
+    /// rows track the ACTUAL actor of the exercised call, never a fixed
+    /// unrelated payer.
     function _snapActor(World memory w, address gauge, address who) internal view returns (Snap memory s) {
         // Whole public Listing bound by one hash (CX-TRUST); totalEscrow and
         // the custody/controller/allowance/venue observations stay separate.

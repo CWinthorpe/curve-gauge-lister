@@ -50,10 +50,11 @@ abstract contract TestBase {
 
     event GaugeListed(
         address indexed gauge,
-        address indexed pool,
         address indexed payer,
         int128 gaugeType,
+        uint256 listedAt,
         uint256 listingEpoch,
+        uint256 expiryAt,
         uint256 fee,
         bool daoExempt
     );
@@ -67,9 +68,9 @@ abstract contract TestBase {
     );
     event QuarterReleased(address indexed gauge, uint256 indexed scheduledEpoch, uint256 amount, uint256 remaining);
     event EscrowConfiscated(address indexed gauge, address indexed feeDistributor, uint256 amount, uint256 receiptWeek);
+    event EscrowExpired(address indexed gauge, address indexed feeDistributor, uint256 amount, uint256 receiptWeek);
     event FeeCheckpointResult(bool success);
     event PauseSet(bool paused);
-    event AdmissionConfigSet(address registry, uint8 maxCoins);
     event PlatformConfigSet(address votium, address voteMarket, uint16 votiumBps);
     event OwnershipTransferStarted(address indexed owner, address indexed pendingOwner);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);

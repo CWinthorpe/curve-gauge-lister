@@ -60,7 +60,8 @@ abstract contract ForkTrustedFactoryScenarios is ForkFixture {
     uint256 internal constant LEGACY_GAUGE_INDEX = 0;
     int128 internal constant LEGACY_GAUGE_TYPE = 5;
 
-    bytes32 internal constant T_LISTED = keccak256("GaugeListed(address,address,address,int128,uint256,uint256,bool)");
+    bytes32 internal constant T_LISTED =
+        keccak256("GaugeListed(address,address,int128,uint256,uint256,uint256,uint256,bool)");
 
     /// @dev Validator core identity + module code identity at the CURRENT
     /// fork block (read-only). Owner at both verification blocks was the DAO
@@ -154,23 +155,27 @@ abstract contract ForkTrustedFactoryScenarios is ForkFixture {
         uint256 nGaugesBefore = uint256(int256(IControllerVenue(CONTROLLER).n_gauges()));
         fvm.recordLogs();
         fvm.prank(payer());
-        t.lister.listGauge(POOL_PRIMARY, GAUGE_PRIMARY, GAUGE_INDEX, HANDLER_ID);
+        t.lister.listGauge(GAUGE_PRIMARY);
         FVm.Log[] memory logs = fvm.getRecordedLogs();
 
-        // TF_FORK_PAID_EXACT: exact fee custody, complete original 15-field
-        // Active record, type, raw weight zero, GaugeListed and controller
-        // membership.
+        // TF_FORK_PAID_EXACT: exact fee custody, complete HYBRID3 14-field
+        // Active record at the FIXED lister type 0 (root geography and a
+        // factory's former registry type do not change the selected type),
+        // raw weight zero, GaugeListed and controller membership. The
+        // registry reads above are explanatory observations, not admission
+        // gates or stored fields.
         assertEq(IErc20Venue(CRVUSD).balanceOf(payer()), payerBefore - FEE, "TF_FORK_PAID_EXACT: payer exact debit");
         assertEq(IErc20Venue(CRVUSD).balanceOf(address(t.lister)), FEE, "TF_FORK_PAID_EXACT: core exact credit");
         assertEq(t.lister.totalEscrow(), FEE, "TF_FORK_PAID_EXACT: totalEscrow FEE");
         CurveGaugeLister.Listing memory rec = t.lister.getListing(GAUGE_PRIMARY);
         assertEq(uint256(rec.status), uint256(CurveGaugeLister.Status.Active), "TF_FORK_PAID_EXACT: Active");
-        assertEq(rec.pool, POOL_PRIMARY, "TF_FORK_PAID_EXACT: pool");
-        assertEq(rec.lpToken, lpPrimary, "TF_FORK_PAID_EXACT: lp");
+        lpPrimary; // explanatory registry-LP observation, not a stored field
         assertEq(rec.payer, payer(), "TF_FORK_PAID_EXACT: payer");
-        assertEq(rec.admissionRegistry, METAREGISTRY, "TF_FORK_PAID_EXACT: admission registry");
-        assertEq(rec.gaugeType, DERIVED_TYPE, "TF_FORK_PAID_EXACT: real derived type");
+        assertEq(rec.gaugeType, int128(0), "TF_FORK_PAID_EXACT: fixed lister type 0");
+        assertEq(rec.gaugeType, t.lister.LISTING_GAUGE_TYPE(), "TF_FORK_PAID_EXACT: displayed type equals constant");
+        assertEq(rec.listedAt, FORK_TIMESTAMP, "TF_FORK_PAID_EXACT: listedAt actual");
         assertEq(rec.listingEpoch, LISTING_EPOCH, "TF_FORK_PAID_EXACT: listing epoch");
+        assertEq(rec.expiryAt, FORK_TIMESTAMP + 12 * WEEK, "TF_FORK_PAID_EXACT: expiry actual+12w");
         assertEq(uint256(rec.epochsReleased), 0, "TF_FORK_PAID_EXACT: epochsReleased");
         assertEq(rec.deposited, FEE, "TF_FORK_PAID_EXACT: deposited");
         assertEq(rec.remaining, FEE, "TF_FORK_PAID_EXACT: remaining");
@@ -180,9 +185,7 @@ abstract contract ForkTrustedFactoryScenarios is ForkFixture {
         assertEq(rec.voteMarket, address(t.vma), "TF_FORK_PAID_EXACT: votemarket snapshot");
         assertEq(uint256(rec.votiumBps), 5000, "TF_FORK_PAID_EXACT: bps snapshot");
         assertEq(
-            IControllerVenue(CONTROLLER).gauge_types(GAUGE_PRIMARY),
-            DERIVED_TYPE,
-            "TF_FORK_PAID_EXACT: real controller membership type"
+            IControllerVenue(CONTROLLER).gauge_types(GAUGE_PRIMARY), int128(0), "TF_FORK_PAID_EXACT: canonical type 0"
         );
         assertEq(IControllerVenue(CONTROLLER).get_gauge_weight(GAUGE_PRIMARY), 0, "TF_FORK_PAID_EXACT: raw weight zero");
         assertEq(
@@ -192,15 +195,16 @@ abstract contract ForkTrustedFactoryScenarios is ForkFixture {
         );
         bool listed;
         for (uint256 i = 0; i < logs.length; ++i) {
-            if (logs[i].emitter == address(t.lister) && logs[i].topics.length == 4 && logs[i].topics[0] == T_LISTED) {
+            if (logs[i].emitter == address(t.lister) && logs[i].topics.length == 3 && logs[i].topics[0] == T_LISTED) {
                 listed = true;
                 assertEq(uint256(logs[i].topics[1]), uint256(uint160(GAUGE_PRIMARY)), "GaugeListed gauge");
-                assertEq(uint256(logs[i].topics[2]), uint256(uint160(POOL_PRIMARY)), "GaugeListed pool");
-                assertEq(uint256(logs[i].topics[3]), uint256(uint160(payer())), "GaugeListed payer");
-                (int128 ty, uint256 ep, uint256 fee, bool dao) =
-                    abi.decode(logs[i].data, (int128, uint256, uint256, bool));
-                assertEq(ty, DERIVED_TYPE, "GaugeListed type");
+                assertEq(uint256(logs[i].topics[2]), uint256(uint160(payer())), "GaugeListed payer");
+                (int128 ty, uint256 lat, uint256 ep, uint256 exp, uint256 fee, bool dao) =
+                    abi.decode(logs[i].data, (int128, uint256, uint256, uint256, uint256, bool));
+                assertEq(ty, int128(0), "GaugeListed type");
+                assertEq(lat, FORK_TIMESTAMP, "GaugeListed listedAt");
                 assertEq(ep, LISTING_EPOCH, "GaugeListed epoch");
+                assertEq(exp, FORK_TIMESTAMP + 12 * WEEK, "GaugeListed expiryAt");
                 assertEq(fee, FEE, "GaugeListed fee");
                 assertFalse(dao, "GaugeListed paid");
             }
@@ -259,8 +263,13 @@ abstract contract ForkTrustedFactoryScenarios is ForkFixture {
         );
         assertFalse(IGaugeVenue(GAUGE_LEGACY).is_killed(), "TF_FORK_LEGACY_MINTER_ROUTE: live flag false");
 
-        // MetaRegistry authentication at handler/index 0, type 5, two
-        // distinct nonzero coins, and genuine controller absence.
+        // EXPLANATORY historical observation (never an acceptance gate, §3.4):
+        // the MetaRegistry still records this legacy candidate at handler/
+        // index 0 with registry type 5 and two distinct nonzero coins. That
+        // registry type does NOT change the lister's selected type: the
+        // candidate is admitted at the FIXED type 0 and no type-5 exception
+        // is claimed. Genuine controller absence is the pre-admission
+        // requirement below.
         IMetaRegistryVenue reg = IMetaRegistryVenue(METAREGISTRY);
         assertTrue(reg.is_registered(POOL_LEGACY, LEGACY_HANDLER_ID), "TF_FORK_LEGACY_MINTER_ROUTE: registered");
         assertEq(
@@ -305,7 +314,7 @@ abstract contract ForkTrustedFactoryScenarios is ForkFixture {
         uint256 nGaugesBefore = uint256(int256(IControllerVenue(CONTROLLER).n_gauges()));
         fvm.recordLogs();
         fvm.prank(payer());
-        t.lister.listGauge(POOL_LEGACY, GAUGE_LEGACY, LEGACY_GAUGE_INDEX, LEGACY_HANDLER_ID);
+        t.lister.listGauge(GAUGE_LEGACY);
         FVm.Log[] memory logs = fvm.getRecordedLogs();
 
         // TF_FORK_LEGACY_PAID_EXACT.
@@ -314,26 +323,25 @@ abstract contract ForkTrustedFactoryScenarios is ForkFixture {
         assertEq(t.lister.totalEscrow(), FEE, "TF_FORK_LEGACY_PAID_EXACT: totalEscrow FEE");
         CurveGaugeLister.Listing memory rec = t.lister.getListing(GAUGE_LEGACY);
         assertEq(uint256(rec.status), uint256(CurveGaugeLister.Status.Active), "TF_FORK_LEGACY_PAID_EXACT: Active");
-        assertEq(rec.pool, POOL_LEGACY, "TF_FORK_LEGACY_PAID_EXACT: pool");
-        assertEq(rec.lpToken, LP_LEGACY, "TF_FORK_LEGACY_PAID_EXACT: distinct LP recorded");
         assertEq(rec.payer, payer(), "TF_FORK_LEGACY_PAID_EXACT: payer");
-        assertEq(rec.admissionRegistry, METAREGISTRY, "TF_FORK_LEGACY_PAID_EXACT: registry");
-        assertEq(rec.gaugeType, LEGACY_GAUGE_TYPE, "TF_FORK_LEGACY_PAID_EXACT: type 5 recorded");
+        assertEq(rec.gaugeType, int128(0), "TF_FORK_LEGACY_PAID_EXACT: FIXED lister type 0 (no type-5 exception)");
+        assertEq(rec.listedAt, FORK_TIMESTAMP, "TF_FORK_LEGACY_PAID_EXACT: listedAt actual");
         assertEq(rec.listingEpoch, LISTING_EPOCH, "TF_FORK_LEGACY_PAID_EXACT: epoch");
+        assertEq(rec.expiryAt, FORK_TIMESTAMP + 12 * WEEK, "TF_FORK_LEGACY_PAID_EXACT: expiry actual+12w");
         assertEq(rec.deposited, FEE, "TF_FORK_LEGACY_PAID_EXACT: deposited");
         assertEq(rec.remaining, FEE, "TF_FORK_LEGACY_PAID_EXACT: remaining");
         assertEq(uint256(rec.epochsReleased), 0, "TF_FORK_LEGACY_PAID_EXACT: epochsReleased");
         assertEq(rec.confiscated, 0, "TF_FORK_LEGACY_PAID_EXACT: confiscated");
-        // The legacy row mirrors the SS-ng row's complete original 15-field
-        // record coverage.
+        // The legacy row mirrors the SS-ng row's complete 14-field record
+        // coverage.
         assertEq(rec.released, 0, "TF_FORK_LEGACY_PAID_EXACT: released");
         assertEq(rec.votium, address(t.va), "TF_FORK_LEGACY_PAID_EXACT: votium");
         assertEq(rec.voteMarket, address(t.vma), "TF_FORK_LEGACY_PAID_EXACT: votemarket");
         assertEq(uint256(rec.votiumBps), 5000, "TF_FORK_LEGACY_PAID_EXACT: bps");
         assertEq(
             IControllerVenue(CONTROLLER).gauge_types(GAUGE_LEGACY),
-            LEGACY_GAUGE_TYPE,
-            "TF_FORK_LEGACY_PAID_EXACT: real controller membership type 5"
+            int128(0),
+            "TF_FORK_LEGACY_PAID_EXACT: canonical membership at FIXED type 0"
         );
         assertEq(
             IControllerVenue(CONTROLLER).get_gauge_weight(GAUGE_LEGACY), 0, "TF_FORK_LEGACY_PAID_EXACT: raw weight zero"
@@ -345,17 +353,17 @@ abstract contract ForkTrustedFactoryScenarios is ForkFixture {
         );
         bool listed;
         for (uint256 i = 0; i < logs.length; ++i) {
-            if (logs[i].emitter == address(t.lister) && logs[i].topics.length == 4 && logs[i].topics[0] == T_LISTED) {
+            if (logs[i].emitter == address(t.lister) && logs[i].topics.length == 3 && logs[i].topics[0] == T_LISTED) {
                 listed = true;
                 assertEq(uint256(logs[i].topics[1]), uint256(uint160(GAUGE_LEGACY)), "GaugeListed legacy gauge");
-                assertEq(uint256(logs[i].topics[2]), uint256(uint160(POOL_LEGACY)), "GaugeListed legacy pool");
-                // Parity with the SS-ng row: the legacy payload pins the
-                // payer topic too.
-                assertEq(uint256(logs[i].topics[3]), uint256(uint160(payer())), "GaugeListed legacy payer");
-                (int128 ty, uint256 ep, uint256 fee, bool dao) =
-                    abi.decode(logs[i].data, (int128, uint256, uint256, bool));
-                assertEq(ty, LEGACY_GAUGE_TYPE, "GaugeListed legacy type");
+                // Parity with the SS-ng row: the payer is an indexed topic.
+                assertEq(uint256(logs[i].topics[2]), uint256(uint160(payer())), "GaugeListed legacy payer");
+                (int128 ty, uint256 lat, uint256 ep, uint256 exp, uint256 fee, bool dao) =
+                    abi.decode(logs[i].data, (int128, uint256, uint256, uint256, uint256, bool));
+                assertEq(ty, int128(0), "GaugeListed legacy FIXED type");
+                assertEq(lat, FORK_TIMESTAMP, "GaugeListed legacy listedAt");
                 assertEq(ep, LISTING_EPOCH, "GaugeListed legacy epoch");
+                assertEq(exp, FORK_TIMESTAMP + 12 * WEEK, "GaugeListed legacy expiryAt");
                 assertEq(fee, FEE, "GaugeListed legacy fee");
                 assertFalse(dao, "GaugeListed legacy paid");
             }

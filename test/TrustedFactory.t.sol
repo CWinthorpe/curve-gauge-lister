@@ -8,6 +8,7 @@ import {MockERC20} from "../contracts/mocks/MockERC20.sol";
 import {MockPool} from "../contracts/mocks/MockPool.sol";
 import {MockListingController} from "../contracts/mocks/MockListingController.sol";
 import {MockIncentivePlatform} from "../contracts/mocks/MockIncentivePlatform.sol";
+import {MockGauge} from "../contracts/mocks/MockGauge.sol";
 import {
     AlwaysTrueTrustedValidator,
     NoSelectorValidator,
@@ -21,12 +22,14 @@ import {
 
 /// @title TrustedFactoryTest
 /// @notice The eight no-bounty trust identities, ported with their names
-/// unchanged from the retired V2 suite onto the amended V1 core
-/// (plans/V1ALIGN-PLAN.md §4; V1ALIGN-WITNESSES.md §2): constructor
-/// parameterization, exact target argument, legacy/non-factory policy,
-/// untrusted-before-effects ordering, read-fault fail-closed normalization,
-/// registry precedence, DAO-free-lane independence and admission-only
-/// scoping. Bounty hook/report/claim scaffolding is not inherited; the
+/// unchanged (where the HYBRID3 disposition map retains them) from the
+/// amended V1 core onto the HYBRID3 core (plans/HYBRID3-SPEC.md §8.3-§8.4):
+/// constructor parameterization, exact target argument, legacy/non-factory
+/// policy, untrusted-before-effects ordering, read-fault fail-closed
+/// normalization, TRUST PRECEDENCE (the registry-prerequisite family is
+/// deliberately retired — MetaRegistry recognition is not reproduced by the
+/// validator), vault and root family reciprocal policies, DAO-free-lane
+/// independence and admission-only scoping including the expiry trigger. Bounty hook/report/claim scaffolding is not inherited; the
 /// original V1 Listing/event and all-FD law is what these witnesses assert.
 /// @dev SCOPE DISTINCTION (S04): these offline identities exercise CORE
 /// BEHAVIOUR (the product's own ordering, error normalization and effect
@@ -68,7 +71,6 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
             address(crvUSD),
             address(controller),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(votium), address(voteMarket), 5000),
             address(0)
         ) {
@@ -81,7 +83,6 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
             address(crvUSD),
             address(controller),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(votium), address(voteMarket), 5000),
             actor("eoaValidator")
         ) {
@@ -98,7 +99,6 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
             address(crvUSD),
             address(controller),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(votium), address(voteMarket), 5000),
             address(0)
         ) {
@@ -116,7 +116,6 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
             address(crvUSD),
             address(controller),
             address(fd),
-            CurveGaugeLister.AdmissionConfig(address(registry), 8),
             CurveGaugeLister.PlatformConfig(address(votium), address(voteMarket), 5000),
             eoaValidator
         ) {
@@ -183,15 +182,14 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
         // checked against THIS value, never against each other.
         uint256 expectedEpoch = (block.timestamp / WEEK) * WEEK;
 
-        // TF_TRUSTED_PAID_ACTIVE: full original 15-field Active listing,
-        // controller type and zero raw weight.
+        // TF_TRUSTED_PAID_ACTIVE: full HYBRID3 14-field Active listing,
+        // fixed controller type 0 and zero raw weight.
         CurveGaugeLister.Listing memory rec = w.core_.getListing(c.gauge);
         assertEq(uint256(rec.status), uint256(CurveGaugeLister.Status.Active), "TF_TRUSTED_PAID_ACTIVE: Active");
-        assertEq(rec.pool, c.pool, "TF_TRUSTED_PAID_ACTIVE: pool");
-        assertEq(rec.lpToken, c.lp, "TF_TRUSTED_PAID_ACTIVE: lp");
-        assertEq(rec.payer, payer, "TF_TRUSTED_PAID_ACTIVE: payer");
-        assertEq(rec.admissionRegistry, address(registry), "TF_TRUSTED_PAID_ACTIVE: admission registry");
-        assertEq(rec.gaugeType, int128(0), "TF_TRUSTED_PAID_ACTIVE: derived type");
+        assertEq(rec.payer, payer, "TF_TRUSTED_PAID_ACTIVE: payer is the actual caller");
+        assertEq(rec.gaugeType, int128(0), "TF_TRUSTED_PAID_ACTIVE: fixed lister type 0");
+        assertEq(rec.listedAt, block.timestamp, "TF_TRUSTED_PAID_ACTIVE: listedAt is the actual timestamp");
+        assertEq(rec.expiryAt, block.timestamp + 12 * WEEK, "TF_TRUSTED_PAID_ACTIVE: expiry at actual+12 weeks");
         assertEq(uint256(rec.epochsReleased), 0, "TF_TRUSTED_PAID_ACTIVE: epochsReleased");
         assertEq(rec.deposited, FEE_AMOUNT, "TF_TRUSTED_PAID_ACTIVE: deposited");
         assertEq(rec.remaining, FEE_AMOUNT, "TF_TRUSTED_PAID_ACTIVE: remaining");
@@ -217,18 +215,19 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
         bool listed;
         for (uint256 i = 0; i < logs.length; ++i) {
             if (
-                logs[i].emitter == address(w.core_) && logs[i].topics.length == 4 && logs[i].topics[0] == T_GAUGE_LISTED
+                logs[i].emitter == address(w.core_) && logs[i].topics.length == 3 && logs[i].topics[0] == T_GAUGE_LISTED
             ) {
                 listed = true;
                 assertEq(uint256(logs[i].topics[1]), uint256(uint160(c.gauge)), "GaugeListed gauge topic");
-                assertEq(uint256(logs[i].topics[2]), uint256(uint160(c.pool)), "GaugeListed pool topic");
-                assertEq(uint256(logs[i].topics[3]), uint256(uint160(payer)), "GaugeListed payer topic");
-                (int128 lgType, uint256 lEpoch, uint256 lFee, bool lDao) =
-                    abi.decode(logs[i].data, (int128, uint256, uint256, bool));
+                assertEq(uint256(logs[i].topics[2]), uint256(uint160(payer)), "GaugeListed payer topic");
+                (int128 lgType, uint256 lListedAt, uint256 lEpoch, uint256 lExpiry, uint256 lFee, bool lDao) =
+                    abi.decode(logs[i].data, (int128, uint256, uint256, uint256, uint256, bool));
                 assertEq(lgType, int128(0), "GaugeListed type");
+                assertEq(lListedAt, block.timestamp, "GaugeListed listedAt is the actual timestamp");
                 assertEq(lFee, FEE_AMOUNT, "GaugeListed fee");
                 assertFalse(lDao, "GaugeListed daoExempt false");
                 assertEq(lEpoch, expectedEpoch, "GaugeListed epoch matches independently expected epoch");
+                assertEq(lExpiry, block.timestamp + 12 * WEEK, "GaugeListed expiry matches expected anchor");
             }
         }
         assertTrue(listed, "TF_EXACT_FEE_AND_MEMBERSHIP: GaugeListed payload fully decoded");
@@ -475,17 +474,15 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
         _tf4ObservedPreWriteOrdering();
     }
 
-    /// @dev Registry-authenticated candidate with no factory-policy wiring:
-    // the observing validator witnesses effect ORDERING, not the reciprocal
-    // proof, so the factory claim is never consulted (S04).
+    /// @dev Factory-claiming candidate with no factory-policy wiring: the
+    /// observing validator witnesses effect ORDERING, not the reciprocal
+    /// proof, so the factory claim is never consulted (S04). No registry
+    /// participates: the core has no MetaRegistry dependency.
     function _observingCandidate() private returns (Candidate memory c) {
         c.lp = address(new MockERC20(18));
         c.pool = address(new MockPool());
         c.gauge = address(new FactoryClaimGauge(c.lp, address(0xDEAD)));
         c.factory = address(0xDEAD);
-        c.slot = _nextSlot++ % 10;
-        registry.setPool(c.pool, c.slot, c.lp, _coins2(), 2);
-        registry.setGauge(c.pool, c.slot, 0, c.gauge, int128(0));
     }
 
     /// @dev Added matrix cell (S04; complete-observation form per CX-TRUST):
@@ -539,12 +536,11 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
         // FEE liability. The honest product must fail here; only a mutant
         // that writes before reading would pass.
         CurveGaugeLister.Listing memory postWrite;
-        postWrite.pool = c2.pool;
-        postWrite.lpToken = c2.lp;
         postWrite.payer = payer;
-        postWrite.admissionRegistry = address(registry);
         postWrite.gaugeType = int128(0);
+        postWrite.listedAt = block.timestamp;
         postWrite.listingEpoch = (block.timestamp / WEEK) * WEEK;
+        postWrite.expiryAt = block.timestamp + 12 * WEEK;
         postWrite.status = CurveGaugeLister.Status.Active;
         postWrite.epochsReleased = 0;
         postWrite.deposited = FEE_AMOUNT;
@@ -737,104 +733,79 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
     }
 
     // ---------------------------------------------------------------
-    // identity 6 — registry authentication precedes trust
+    // identity 6 — trust precedes readiness and all effects (§8.3 rewrite)
     // ---------------------------------------------------------------
 
-    function test_TF_RegistryAuthenticationPrecedesTrust() public {
+    /// @notice HYBRID3 §8.3 rewrite of test_TF_RegistryAuthenticationPrecedes
+    /// Trust. The registry-before-trust claim is retired with the MetaRegistry
+    /// prerequisite (it was never reproduced by the validator). The binding
+    /// ordering law here is §3.3: lane pre-checks (pause, gauge presence,
+    /// permanent duplicate, canonical membership precheck) precede the trust
+    /// read; the trust read precedes adapter readiness and ALL effects —
+    /// record write, liability, fee pull, controller add and events — for
+    /// both the ordinary payer and an owner-paid call, which pays the exact
+    /// fee and becomes the record's actual payer with no exceptions.
+    function test_H3_TrustPrecedesReadinessAndAllEffects() public {
         // A checker that REVERTS any call: if the product reached the trust
         // read first, every precedence case below would surface
-        // TrustedGaugeCheckFailed instead of the original error.
+        // TrustedGaugeCheckFailed instead of the original pre-check error.
+        // TF_PRECHECK_PAUSE / TF_PRECHECK_GAUGE_PRESENCE.
+        _h6PrechecksPauseAndPresence();
+
+        // TF_PRECHECK_DUPLICATE: admit with a HEALTHY checker, then REVERT
+        // the checker and relist — AlreadyListed must win, both lanes.
+        // TF_PRECHECK_DUPLICATE (both lanes) and TF_PRECHECK_MEMBERSHIP.
+        _h6PrechecksDuplicateAndMembership();
+
+        // TF_TRUST_PRECEDES_READINESS_AND_EFFECTS (ordinary payer): a
+        // false-rejection checker on an UNBOUND positive-share endpoint
+        // yields exactly UntrustedGauge — never PlatformNotReady — with no
+        // fee, record, liability, controller add or event (the retained
+        // identity-4 helper carries the full PRE-STATE snapshot equality,
+        // and _tf4UnboundReadiness built exactly this never-bound world).
+        _tf4UnboundReadiness();
+
+        // Owner-paid exactness: the owner pays the identical law, the
+        // identical fee, and becomes the record's ACTUAL payer — no validator
+        // or fee exception exists.
+        _h6OwnerPaidExact();
+    }
+
+    function _h6PrechecksPauseAndPresence() private {
         ConfigurableTrustedValidator v = new ConfigurableTrustedValidator();
         v.setTopFault(ConfigurableTrustedValidator.TopFault.Revert);
         World memory w = _newWorld(address(v));
-        _tf6RegistryChecks(v, w);
-        _tf6StructuralPrecedence(v, w);
-        _tf6PauseAndDuplicatePrecedence();
-        _tf6ValidPoolReachesTrust();
-    }
 
-    function _tf6RegistryChecks(ConfigurableTrustedValidator v, World memory w) private {
-        // Unregistered pool -> PoolNotRegistered (TF_REGISTRY_FIRST).
-        Candidate memory c1 = _method1Candidate(v);
-        registry.setRegistered(c1.pool, c1.slot, false);
-        (bool ok1, bytes memory ret1) = _paidCall(w, payer, c1);
-        _expectRevertedWith(
-            ok1,
-            ret1,
-            _wantE(CurveGaugeLister.PoolNotRegistered.selector),
-            "TF_REGISTRY_FIRST: registry authentication precedes the trust read"
-        );
-
-        // Registered pool, wrong gauge association -> GaugeMismatch
-        // (TF_ASSOCIATION_FIRST): the registry's reverse association is
-        // checked before any trust read.
-        Candidate memory c3 = _method1Candidate(v);
-        address wrongGauge = address(new FactoryClaimGauge(c3.lp, c3.factory));
-        registry.setGauge(c3.pool, c3.slot, 0, wrongGauge, int128(0));
-        (bool ok3, bytes memory ret3) = _paidCall(w, payer, c3);
-        _expectRevertedWith(
-            ok3,
-            ret3,
-            _wantE(CurveGaugeLister.GaugeMismatch.selector),
-            "TF_ASSOCIATION_FIRST: reverse gauge association precedes the trust read"
-        );
-
-        // LP mismatch retains BadLpToken.
-        Candidate memory c4 = _method1Candidate(v);
-        address otherLp = address(new MockERC20(18));
-        registry.setPool(c4.pool, c4.slot, otherLp, _coins2(), 2);
-        (bool ok4, bytes memory ret4) = _paidCall(w, payer, c4);
-        _expectRevertedWith(
-            ok4,
-            ret4,
-            _wantE(CurveGaugeLister.BadLpToken.selector),
-            "TF_ASSOCIATION_FIRST: LP association precedes the trust read"
-        );
-    }
-
-    function _tf6StructuralPrecedence(ConfigurableTrustedValidator v, World memory w) private {
-        // Retained earlier precedence: index bounds and code checks still
-        // precede the trust read (this is NOT a trust-first rewrite).
-        Candidate memory c5 = _method1Candidate(v);
-        vm.prank(payer);
-        (bool ok5, bytes memory ret5) =
-            address(w.core_).call(abi.encodeCall(CurveGaugeLister.listGauge, (c5.pool, c5.gauge, uint256(10), c5.slot)));
-        _expectRevertedWith(
-            ok5,
-            ret5,
-            _wantE(CurveGaugeLister.IndexOutOfRange.selector),
-            "TF_REGISTRY_FIRST: index bounds precede the trust read"
-        );
-
-        Candidate memory c6 = _method1Candidate(v);
-        vm.prank(payer);
-        (bool ok6, bytes memory ret6) = address(w.core_)
-            .call(abi.encodeCall(CurveGaugeLister.listGauge, (c6.pool, actor("codelessGauge"), uint256(0), c6.slot)));
-        _expectRevertedWith(
-            ok6,
-            ret6,
-            abi.encodeWithSelector(CurveGaugeLister.NoCode.selector, actor("codelessGauge")),
-            "TF_REGISTRY_FIRST: structural code checks precede the trust read"
-        );
-    }
-
-    function _tf6PauseAndDuplicatePrecedence() private {
-        ConfigurableTrustedValidator vp = new ConfigurableTrustedValidator();
-        vp.setTopFault(ConfigurableTrustedValidator.TopFault.Revert);
-        World memory wp = _newWorld(address(vp));
+        // TF_PRECHECK_PAUSE: pause precedes the trust read.
         vm.prank(daoOwner);
-        wp.core_.setPaused(true);
-        Candidate memory cp = _method1Candidate(vp);
-        (bool okP, bytes memory retP) = _paidCall(wp, payer, cp);
+        w.core_.setPaused(true);
+        Candidate memory cp = _method1Candidate(v);
+        (bool okP, bytes memory retP) = _paidCall(w, payer, cp);
         _expectRevertedWith(
-            okP,
-            retP,
-            _wantE(CurveGaugeLister.ListingsPaused.selector),
-            "TF_REGISTRY_FIRST: pause precedes the trust read"
+            okP, retP, _wantE(CurveGaugeLister.ListingsPaused.selector), "H3_PRECHECK: pause precedes trust"
         );
+        vm.prank(daoOwner);
+        w.core_.setPaused(false);
 
-        // Duplicate: admit with a healthy checker, then REVERT the checker
-        // and relist — AlreadyListed must win.
+        // TF_PRECHECK_GAUGE_PRESENCE: zero and code-less gauges precede trust.
+        Candidate memory cz = _method1Candidate(v);
+        cz.gauge = address(0);
+        (bool okZ, bytes memory retZ) = _paidCall(w, payer, cz);
+        _expectRevertedWith(
+            okZ, retZ, _wantE(CurveGaugeLister.ZeroTarget.selector), "H3_PRECHECK: zero gauge precedes trust"
+        );
+        Candidate memory cE = _method1Candidate(v);
+        cE.gauge = actor("codelessGauge");
+        (bool okC, bytes memory retC) = _paidCall(w, payer, cE);
+        _expectRevertedWith(
+            okC,
+            retC,
+            abi.encodeWithSelector(CurveGaugeLister.NoCode.selector, actor("codelessGauge")),
+            "H3_PRECHECK: code-less gauge precedes trust"
+        );
+    }
+
+    function _h6PrechecksDuplicateAndMembership() private {
         ConfigurableTrustedValidator vd = new ConfigurableTrustedValidator();
         World memory wd = _newWorld(address(vd));
         Candidate memory cd = _method1Candidate(vd);
@@ -846,21 +817,69 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
             dok2,
             dret2,
             abi.encodeWithSelector(CurveGaugeLister.AlreadyListed.selector, cd.gauge),
-            "TF_REGISTRY_FIRST: duplicate protection precedes the trust read"
+            "H3_PRECHECK: duplicate protection precedes the trust read"
         );
+        (bool fok2, bytes memory fre2) = _freeCall(wd, daoOwner, cd, 0);
+        _expectRevertedWith(
+            fok2,
+            fre2,
+            abi.encodeWithSelector(CurveGaugeLister.AlreadyListed.selector, cd.gauge),
+            "H3_PRECHECK: duplicate protection precedes the trust read on the free lane"
+        );
+
+        // TF_PRECHECK_MEMBERSHIP: a gauge already canonically registered
+        // (external DAO addition) is refused by the membership precheck
+        // BEFORE the reverting trust read is ever reached.
+        ConfigurableTrustedValidator vm_ = new ConfigurableTrustedValidator();
+        vm_.setTopFault(ConfigurableTrustedValidator.TopFault.Revert);
+        World memory wm = _newWorld(address(vm_));
+        Candidate memory cm = _method1Candidate(vm_);
+        vm.prank(controllerDao);
+        wm.ctl.add_gauge(cm.gauge, int128(1), 5); // externally registered
+        (bool mok, bytes memory mret) = _paidCall(wm, payer, cm);
+        _expectRevertedWith(
+            mok,
+            mret,
+            abi.encodeWithSelector(CurveGaugeLister.ControllerRegistryOccupied.selector, cm.gauge),
+            "H3_PRECHECK: canonical membership precheck precedes the trust read"
+        );
+
+        // TF_VALID_PRECHECKS_REACH_TRUST: with every pre-check satisfied, a
+        // reverting checker surfaces the trust fault itself.
+        Candidate memory cf = _method1Candidate(vm_);
+        (bool fook, bytes memory fret) = _paidCall(wm, payer, cf);
+        _expectRevertedWith(fook, fret, _wantCheckFailed(cf.gauge), "H3_VALID_PRECHECKS_REACH_TRUST");
     }
 
-    function _tf6ValidPoolReachesTrust() private {
-        // TF_VALID_POOL_REACHES_TRUST: otherwise-valid pool with a REJECTING
-        // (non-faulting) checker reaches UntrustedGauge.
-        ConfigurableTrustedValidator vr = new ConfigurableTrustedValidator();
-        World memory wr = _newWorld(address(vr));
-        Candidate memory cr = _method1Candidate(vr);
-        vr.setRejectAll(true);
-        (bool rok, bytes memory rret) = _paidCall(wr, payer, cr);
-        _expectRevertedWith(rok, rret, _wantUntrusted(cr.gauge), "TF_VALID_POOL_REACHES_TRUST");
+    function _h6OwnerPaidExact() private {
+        ConfigurableTrustedValidator vo = new ConfigurableTrustedValidator();
+        World memory wo = _newWorld(address(vo));
+        Candidate memory co = _method1Candidate(vo);
+        crvUSD.mint(daoOwner, FEE_AMOUNT);
+        vm.prank(daoOwner);
+        crvUSD.approve(address(wo.core_), FEE_AMOUNT);
+        (bool ok, bytes memory ret) = _paidCall(wo, daoOwner, co);
+        _expectSucceeded(ok, ret, "H3_OWNER_PAID: owner pays the identical law");
+        CurveGaugeLister.Listing memory rec = wo.core_.getListing(co.gauge);
+        assertEq(rec.payer, daoOwner, "H3_OWNER_PAID: payer is the actual caller");
+        assertEq(uint256(rec.status), uint256(CurveGaugeLister.Status.Active), "H3_OWNER_PAID: Active");
+        assertEq(rec.deposited, FEE_AMOUNT, "H3_OWNER_PAID: exact fee");
+        assertEq(rec.gaugeType, int128(0), "H3_OWNER_PAID: fixed type 0");
+        assertEq(wo.core_.totalEscrow(), FEE_AMOUNT, "H3_OWNER_PAID: liability");
+        assertEq(wo.ctl.gauge_types(co.gauge), int128(0), "H3_OWNER_PAID: membership type 0");
+        // And under a rejecting checker the owner attempt changes NOTHING.
+        vo.setRejectAll(true);
+        Candidate memory cn = _method1Candidate(vo);
+        crvUSD.mint(daoOwner, FEE_AMOUNT);
+        vm.prank(daoOwner);
+        crvUSD.approve(address(wo.core_), FEE_AMOUNT);
+        (bool nk, bytes memory nret) = _paidCall(wo, daoOwner, cn);
+        _expectRevertedWith(nk, nret, _wantUntrusted(cn.gauge), "H3_OWNER_PAID: no validator exception");
+        assertEq(uint256(wo.core_.getListing(cn.gauge).status), 0, "H3_OWNER_PAID: no record");
+        assertEq(wo.ctl.addCalls(), 1, "H3_OWNER_PAID: no add behind the rejection");
     }
 
+    // ---------------------------------------------------------------
     // ---------------------------------------------------------------
     // identity 7 — DAO free lane is trust-independent
     // ---------------------------------------------------------------
@@ -873,7 +892,8 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
         _tf7CheckerStates(v, w);
         _tf7Paused();
         _tf7UnboundAndNoReadiness();
-        _tf7AuthAndRegistryLaw();
+        _tf7AuthAndLocalLaw();
+        _tf7LocalLawSecondHalf();
     }
 
     function _tf7CheckerStates(ConfigurableTrustedValidator v, World memory w) private {
@@ -944,25 +964,68 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
         );
     }
 
-    function _tf7AuthAndRegistryLaw() private {
+    function _tf7AuthAndLocalLaw() private {
+        // The broadened free lane keeps its OWN law: owner-only authority,
+        // permanent local uniqueness, canonical membership rejection,
+        // usable-false kill flag and code-bearing nonzero gauge. The old
+        // registry gate is retired; nothing here consults the validator.
         ConfigurableTrustedValidator vn = new ConfigurableTrustedValidator();
+        vn.setTopFault(ConfigurableTrustedValidator.TopFault.Revert); // never read
         World memory wn = _newWorld(address(vn));
         Candidate memory cs = _plainCandidate();
         (bool okS, bytes memory retS) = _freeCall(wn, stranger, cs, 1);
         _expectRevertedWith(
-            okS,
-            retS,
-            _wantE(CurveGaugeLister.NotOwner.selector),
-            "TF_DAO_AUTH_AND_REGISTRY_RETAINED: outsider still NotOwner"
+            okS, retS, _wantE(CurveGaugeLister.NotOwner.selector), "TF_DAO_AUTH_AND_LOCAL_LAW: outsider still NotOwner"
         );
+        Candidate memory ck = _plainCandidate();
+        MockGauge(ck.gauge).setKilled(true);
+        (bool okK, bytes memory retK) = _freeCall(wn, daoOwner, ck, 1);
+        _expectRevertedWith(
+            okK,
+            retK,
+            _wantE(CurveGaugeLister.GaugeKilledAtAdmission.selector),
+            "TF_DAO_AUTH_AND_LOCAL_LAW: killed flag rejected on the free lane"
+        );
+        // Permanent duplicate across lanes.
+        Candidate memory cd = _plainCandidate();
+        (bool okD1, bytes memory retD1) = _freeCall(wn, daoOwner, cd, 1);
+        _expectSucceeded(okD1, retD1, "TF_DAO_AUTH_AND_LOCAL_LAW: control free listing");
+        (bool okD2, bytes memory retD2) = _freeCall(wn, daoOwner, cd, 4);
+        _expectRevertedWith(
+            okD2,
+            retD2,
+            abi.encodeWithSelector(CurveGaugeLister.AlreadyListed.selector, cd.gauge),
+            "TF_DAO_AUTH_AND_LOCAL_LAW: duplicate free listing rejected"
+        );
+        // Canonical membership (external addition) rejected even on the
+        // owner's own free lane.
+    }
+
+    function _tf7LocalLawSecondHalf() private {
+        ConfigurableTrustedValidator vn = new ConfigurableTrustedValidator();
+        vn.setTopFault(ConfigurableTrustedValidator.TopFault.Revert); // never read
+        World memory wn = _newWorld(address(vn));
+        // Canonical membership (external addition) rejected even on the
+        // owner's own free lane.
         Candidate memory cb = _plainCandidate();
-        registry.setRegistered(cb.pool, cb.slot, false);
+        vm.prank(controllerDao);
+        wn.ctl.add_gauge(cb.gauge, int128(1), 5);
         (bool okB, bytes memory retB) = _freeCall(wn, daoOwner, cb, 1);
         _expectRevertedWith(
             okB,
             retB,
-            _wantE(CurveGaugeLister.PoolNotRegistered.selector),
-            "TF_DAO_AUTH_AND_REGISTRY_RETAINED: bad registry still rejected on the free lane"
+            abi.encodeWithSelector(CurveGaugeLister.ControllerRegistryOccupied.selector, cb.gauge),
+            "TF_DAO_AUTH_AND_LOCAL_LAW: canonical membership rejection retained"
+        );
+        // Code-less gauge rejected.
+        Candidate memory cc = _plainCandidate();
+        cc.gauge = actor("eoaGaugeFree");
+        (bool okC, bytes memory retC) = _freeCall(wn, daoOwner, cc, 1);
+        _expectRevertedWith(
+            okC,
+            retC,
+            abi.encodeWithSelector(CurveGaugeLister.NoCode.selector, actor("eoaGaugeFree")),
+            "TF_DAO_AUTH_AND_LOCAL_LAW: code-less gauge rejected"
         );
     }
 
@@ -979,19 +1042,20 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
         private
     {
         // TF_DAO_NO_FACTORY_ALLOWED: otherwise-valid non-factory gauges are
-        // admitted on the free lane with the exact original 15-field
-        // DaoExempt record.
+        // admitted on the free lane with the exact HYBRID3 14-field DaoExempt
+        // record: zero payer, fixed type 0, actual listedAt, floored
+        // listingEpoch, expiryAt ZERO (it never expires), no escrow cells and
+        // no venue snapshot.
         CurveGaugeLister.Listing memory rec = w.core_.getListing(c.gauge);
         assertEq(
             uint256(rec.status),
             uint256(CurveGaugeLister.Status.DaoExempt),
             "TF_DAO_NO_FACTORY_ALLOWED: exact DaoExempt record"
         );
-        assertEq(rec.pool, c.pool, "TF_DAO_NO_FACTORY_ALLOWED: pool");
-        assertEq(rec.lpToken, c.lp, "TF_DAO_NO_FACTORY_ALLOWED: lp");
         assertEq(rec.payer, address(0), "TF_DAO_NO_FACTORY_ALLOWED: payer zero");
-        assertEq(rec.admissionRegistry, address(registry), "TF_DAO_NO_FACTORY_ALLOWED: registry");
-        assertEq(rec.gaugeType, int128(0), "TF_DAO_NO_FACTORY_ALLOWED: derived type");
+        assertEq(rec.gaugeType, int128(0), "TF_DAO_NO_FACTORY_ALLOWED: fixed type 0");
+        assertEq(rec.listedAt, block.timestamp, "TF_DAO_NO_FACTORY_ALLOWED: actual listedAt");
+        assertEq(rec.expiryAt, 0, "TF_DAO_NO_FACTORY_ALLOWED: DAO-free never expires");
         assertEq(rec.deposited, 0, "TF_DAO_NO_FACTORY_ALLOWED: no escrow");
         assertEq(rec.remaining, 0, "TF_DAO_NO_FACTORY_ALLOWED: no remaining");
         assertEq(rec.released, 0, "TF_DAO_NO_FACTORY_ALLOWED: no release");
@@ -999,9 +1063,9 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
         assertEq(
             w.ctl.get_gauge_weight(c.gauge), initialWeight, "TF_DAO_NO_FACTORY_ALLOWED: supplied initialWeight stamped"
         );
-        // The COMPLETE original 15-field DaoExempt tuple is load-bearing:
-        // the free lane stamps no escrow, no release/confiscation and no
-        // venue snapshot.
+        // The COMPLETE 14-field DaoExempt tuple is load-bearing: the free
+        // lane stamps no escrow, no release/confiscation, no expiry anchor
+        // and no venue snapshot.
         assertEq(
             rec.listingEpoch,
             (block.timestamp / WEEK) * WEEK,
@@ -1025,16 +1089,17 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
         bool freeListed;
         for (uint256 i = 0; i < logs.length; ++i) {
             if (
-                logs[i].emitter == address(w.core_) && logs[i].topics.length == 4 && logs[i].topics[0] == T_GAUGE_LISTED
+                logs[i].emitter == address(w.core_) && logs[i].topics.length == 3 && logs[i].topics[0] == T_GAUGE_LISTED
             ) {
                 freeListed = true;
                 assertEq(uint256(logs[i].topics[1]), uint256(uint160(c.gauge)), "free GaugeListed gauge topic");
-                assertEq(uint256(logs[i].topics[2]), uint256(uint160(c.pool)), "free GaugeListed pool topic");
-                assertEq(uint256(logs[i].topics[3]), uint256(uint160(address(0))), "free GaugeListed payer topic zero");
-                (int128 lgType, uint256 lEpoch, uint256 lFee, bool lDao) =
-                    abi.decode(logs[i].data, (int128, uint256, uint256, bool));
+                assertEq(uint256(logs[i].topics[2]), uint256(uint160(address(0))), "free GaugeListed payer topic zero");
+                (int128 lgType, uint256 lListedAt, uint256 lEpoch, uint256 lExpiry, uint256 lFee, bool lDao) =
+                    abi.decode(logs[i].data, (int128, uint256, uint256, uint256, uint256, bool));
                 assertEq(lgType, int128(0), "free GaugeListed type");
+                assertEq(lListedAt, block.timestamp, "free GaugeListed listedAt");
                 assertEq(lEpoch, (block.timestamp / WEEK) * WEEK, "free GaugeListed epoch independently expected");
+                assertEq(lExpiry, 0, "free GaugeListed expiry zero");
                 assertEq(lFee, 0, "free GaugeListed fee zero");
                 assertTrue(lDao, "free GaugeListed daoExempt true");
             }
@@ -1068,7 +1133,47 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
         // checker, under the same reverting policy.
         _tf8ViewGate(v, w, a.gauge);
         _tf8FeeGate(v, w);
+        _tf8ExpiryNoRecheck(v, w, a.gauge);
         assertTrue(d.gauge != address(0), "TF_NO_RETROACTIVE_KILL_GATE: checkpoint cell ran");
+    }
+
+    /// @dev HYBRID3 §8.2/§8.3: the expiry trigger is also admission-only.
+    /// With the checker REVERTING, the already-admitted gauge (one tranche
+    /// funded, remainder reserved) crosses its fixed twelve-week deadline
+    /// and the permissionless forfeiture completes to the immutable FD with
+    /// the Expired terminal — no retroactive validation, venue or trust
+    /// read gates it, and no venue call is permitted on that branch.
+    function _tf8ExpiryNoRecheck(ConfigurableTrustedValidator v, World memory w, address gauge) private {
+        // a.gauge listed at test start; one tranche released by the drip
+        // cell. Advance to its deadline (well before any other fixture's
+        // own expiry becomes relevant).
+        uint256 listedAt = w.core_.getListing(gauge).listedAt;
+        v.setTopFault(ConfigurableTrustedValidator.TopFault.Revert);
+        vm.warp(listedAt + 12 * WEEK);
+        _fdSpace();
+        uint256 fdBefore = crvUSD.balanceOf(address(fd));
+        vm.recordLogs();
+        vm.prank(stranger);
+        (bool eok, bytes memory eret) =
+            address(w.core_).call(abi.encodeWithSelector(CurveGaugeLister.checkpoint.selector, gauge));
+        _expectSucceeded(eok, eret, "TF_EXPIRY_NO_RECHECK: expiry settlement performs no trust read");
+        (uint256 relE, uint256 confE) = abi.decode(eret, (uint256, uint256));
+        assertEq(relE, 0, "TF_EXPIRY_NO_RECHECK: no venue release at/after deadline");
+        assertEq(confE, FEE_AMOUNT - QUARTER_AMOUNT, "TF_EXPIRY_NO_RECHECK: whole unspent remainder forfeits");
+        assertEq(
+            crvUSD.balanceOf(address(fd)) - fdBefore, FEE_AMOUNT - QUARTER_AMOUNT, "TF_EXPIRY_NO_RECHECK: FD law intact"
+        );
+        assertEq(
+            uint256(w.core_.getListing(gauge).status),
+            uint256(CurveGaugeLister.Status.Expired),
+            "TF_EXPIRY_NO_RECHECK: Expired terminal"
+        );
+        Vm.Log[] memory logsE = vm.getRecordedLogs();
+        _expectLog(logsE, address(w.core_), T_ESCROW_EXPIRED, "TF_EXPIRY_NO_RECHECK: EscrowExpired event");
+        _expectLog(logsE, address(w.core_), T_FEE_CHECKPOINT_RESULT, "TF_EXPIRY_NO_RECHECK: accounting success");
+        assertEq(
+            w.pv.depositCount() + w.pm.depositCount(), 2, "TF_EXPIRY_NO_RECHECK: no venue call on the expiry branch"
+        );
     }
 
     /// @dev Revocation (false) and checker outage (fault) each block NEW
@@ -1246,5 +1351,165 @@ contract TrustedFactoryTest is TrustedFactoryFixture {
     /// 24h gate; retained settlement tests use the same disclosed control).
     function _fdSpace() private {
         fd.setLastTokenTime(block.timestamp - 2 days);
+    }
+
+    // ---------------------------------------------------------------
+    // HYBRID3 births — vault (method 3) and root (method 4) families
+    // ---------------------------------------------------------------
+
+    /// @notice H3-A02 method 3 (VAULT): a genuine lending-vault gauge is
+    /// admitted through the reciprocal gauge_for_vault binding; every broken
+    /// or spoofed variant of that reciprocal proof fails BEFORE any effect
+    /// (no record, no liability, no fee, no controller add). The vault bind
+    /// authenticates the lending vault behind its gauge; it does NOT
+    /// authenticate a MetaRegistry pool and no AMM coins are reconstructed.
+    function test_H3_VaultReciprocalPolicy() public {
+        // Honest control.
+        ConfigurableTrustedValidator v = new ConfigurableTrustedValidator();
+        World memory w = _newWorld(address(v));
+        Candidate memory c = _vaultCandidate(v);
+        assertTrue(c.lp != address(0) && c.pool == address(0), "vault candidate: reported vault set, pool absent");
+        (bool ok, bytes memory ret) = _paidCall(w, payer, c);
+        _expectSucceeded(ok, ret, "H3_VAULT_ACCEPT: genuine vault gauge admitted");
+        CurveGaugeLister.Listing memory rec = w.core_.getListing(c.gauge);
+        assertEq(uint256(rec.status), uint256(CurveGaugeLister.Status.Active), "H3_VAULT_ACCEPT: Active");
+        assertEq(rec.gaugeType, int128(0), "H3_VAULT_ACCEPT: fixed type 0");
+        assertEq(w.ctl.gauge_types(c.gauge), int128(0), "H3_VAULT_ACCEPT: canonical membership 0");
+
+        // Wrong reverse binding: the factory maps the vault to ANOTHER gauge.
+        ConfigurableTrustedValidator v2 = new ConfigurableTrustedValidator();
+        World memory w2 = _newWorld(address(v2));
+        Candidate memory c2 = _vaultCandidate(v2);
+        TrustedFactoryModel(c2.factory).setGaugeForVault(c2.lp, address(new MockGauge(c2.lp)));
+        _vaultMustFailBeforeEffects(w2, c2, "wrong reverse gauge_for_vault binding");
+
+        // Spoofed factory claim: the gauge points at a factory with NO
+        // configured policy (the name alone admits nothing).
+        ConfigurableTrustedValidator v3 = new ConfigurableTrustedValidator();
+        World memory w3 = _newWorld(address(v3));
+        Candidate memory c3 = _vaultCandidate(v3);
+        FactoryClaimGauge(c3.gauge).setFactory(address(new TrustedFactoryModel()));
+        _vaultMustFailBeforeEffects(w3, c3, "factory claim without reciprocal policy");
+
+        // Zero reported vault: rejection, not a fallback to any LP route.
+        ConfigurableTrustedValidator v4 = new ConfigurableTrustedValidator();
+        World memory w4 = _newWorld(address(v4));
+        TrustedFactoryModel f4 = new TrustedFactoryModel();
+        v4.setPolicy(address(f4), address(new GaugeValidationModuleModel()), 3);
+        Candidate memory c4;
+        c4.factory = address(f4);
+        c4.gauge = address(new FactoryClaimGauge(address(0), address(f4)));
+        _vaultMustFailBeforeEffects(w4, c4, "zero reported vault");
+
+        // Disabled policy (method 0) and unsupported method resolve false.
+        ConfigurableTrustedValidator v5 = new ConfigurableTrustedValidator();
+        World memory w5 = _newWorld(address(v5));
+        Candidate memory c5 = _vaultCandidate(v5);
+        v5.setPolicy(c5.factory, address(new GaugeValidationModuleModel()), 0);
+        _vaultMustFailBeforeEffects(w5, c5, "disabled policy");
+        ConfigurableTrustedValidator v6 = new ConfigurableTrustedValidator();
+        World memory w6 = _newWorld(address(v6));
+        Candidate memory c6 = _vaultCandidate(v6);
+        v6.setPolicy(c6.factory, address(new GaugeValidationModuleModel()), 9);
+        _vaultMustFailBeforeEffects(w6, c6, "unsupported policy method");
+
+        // Reciprocal read FAULT: the underlying failure collapses to false
+        // in the real validator — the lister observes canonical false, not
+        // a checker fault.
+        ConfigurableTrustedValidator v7 = new ConfigurableTrustedValidator();
+        World memory w7 = _newWorld(address(v7));
+        Candidate memory c7 = _vaultCandidate(v7);
+        TrustedFactoryModel(c7.factory).setVaultLookupRevert(c7.lp, true);
+        _vaultMustFailBeforeEffects(w7, c7, "faulting gauge_for_vault read");
+
+        // Method 1/2 getters copied onto the vault candidate do NOT admit:
+        // the selected policy is method 3; a gauge whose LP route would
+        // match under a different factory policy still needs THIS factory's
+        // reciprocal vault binding.
+        ConfigurableTrustedValidator v8 = new ConfigurableTrustedValidator();
+        World memory w8 = _newWorld(address(v8));
+        Candidate memory c8 = _vaultCandidate(v8);
+        TrustedFactoryModel(c8.factory).setGauge(c8.lp, c8.gauge); // would satisfy method-1 shape
+        TrustedFactoryModel(c8.factory).setGaugeForVault(c8.lp, address(0)); // but breaks method 3
+        _vaultMustFailBeforeEffects(w8, c8, "copied method-1 getter is not the selected proof");
+    }
+
+    function _vaultMustFailBeforeEffects(World memory w, Candidate memory c, string memory why) private {
+        Snap memory s = _snap(w, c.gauge);
+        vm.recordLogs();
+        (bool ok, bytes memory ret) = _paidCall(w, payer, c);
+        _expectRevertedWith(
+            ok, ret, _wantUntrusted(c.gauge), string.concat("H3_VAULT_REJECT (", why, "): canonical false")
+        );
+        _assertSnapUnchanged(s, _snap(w, c.gauge), string.concat("H3_VAULT_REJECT (", why, "): no effects"));
+        assertEq(w.ctl.addCalls(), s.ctlAdds, string.concat("H3_VAULT_REJECT (", why, "): no controller add"));
+    }
+
+    /// @notice H3-A02 method 4 (FACTORY_IS_VALID_GAUGE): the selected root
+    /// factory's OWN canonical attestation admits an Ethereum root gauge
+    /// that has NO usable LP ABI at all. False, malformed and failing
+    /// attestations are refused before any effect; a copied factory/LP
+    /// getter claim does not substitute; and the core performs no
+    /// lp_token/registry call on this path (the candidate contract exposes
+    /// no lp_token() function at all — any such core call would revert with
+    /// a missing selector instead of admitting).
+    function test_H3_RootFactoryAttestationWithoutLp() public {
+        // Honest control: attestation true on a gauge with NO LP ABI.
+        ConfigurableTrustedValidator v = new ConfigurableTrustedValidator();
+        World memory w = _newWorld(address(v));
+        Candidate memory c = _rootCandidate(v);
+        assertEq(c.lp, address(0), "H3_ROOT_NO_LP: candidate has no LP association at all");
+        (bool ok, bytes memory ret) = _paidCall(w, payer, c);
+        _expectSucceeded(ok, ret, "H3_ROOT_ACCEPT: factory attestation without any LP route");
+        CurveGaugeLister.Listing memory rec = w.core_.getListing(c.gauge);
+        assertEq(uint256(rec.status), uint256(CurveGaugeLister.Status.Active), "H3_ROOT_ACCEPT: Active");
+        assertEq(rec.gaugeType, int128(0), "H3_ROOT_ACCEPT: fixed type 0");
+        assertEq(w.ctl.gauge_types(c.gauge), int128(0), "H3_ROOT_ACCEPT: canonical membership 0");
+
+        // Attestation false.
+        _rootMustFailBeforeEffects(false, false, false, "attestation false");
+        // Attestation malformed (31-byte return): not canonical true.
+        _rootMustFailBeforeEffects(false, false, true, "attestation malformed");
+        // Attestation read fault: underlying failure collapses to false at
+        // the real validator's top level — canonical zero, not a fault.
+        _rootMustFailBeforeEffects(false, true, false, "attestation read fault");
+
+        // Copied factory-claim shape: a method-1/2 gauge (lp_token getter)
+        // presented to a ROOT-policy factory without attestation fails.
+        ConfigurableTrustedValidator v2 = new ConfigurableTrustedValidator();
+        World memory w2 = _newWorld(address(v2));
+        Candidate memory c2 = _method1Candidate(v2); // honest method-1 shape
+        TrustedFactoryModel f = TrustedFactoryModel(c2.factory);
+        f.setValidGauge(c2.gauge, false); // policy re-pointed to method 4 below
+        v2.setPolicy(c2.factory, address(new GaugeValidationModuleModel()), 4);
+        Snap memory s = _snap(w2, c2.gauge);
+        (bool nok, bytes memory nret) = _paidCall(w2, payer, c2);
+        _expectRevertedWith(
+            nok, nret, _wantUntrusted(c2.gauge), "H3_ROOT_NO_LP: a copied factory/LP getter is not the attestation"
+        );
+        _assertSnapUnchanged(s, _snap(w2, c2.gauge), "H3_ROOT_NO_LP: copied-claim cell changed nothing");
+
+        // f.setValidGauge left true-path controls available; re-attesting
+        // the same candidate admits it (disclosed fixture control sequence).
+        f.setValidGauge(c2.gauge, true);
+        (bool ook, bytes memory oret) = _paidCall(w2, payer, c2);
+        _expectSucceeded(ook, oret, "H3_ROOT_ACCEPT: attestation flips the same candidate");
+    }
+
+    function _rootMustFailBeforeEffects(bool valid, bool readFault, bool malformed, string memory why) private {
+        ConfigurableTrustedValidator v = new ConfigurableTrustedValidator();
+        World memory w = _newWorld(address(v));
+        Candidate memory c = _rootCandidate(v);
+        TrustedFactoryModel(c.factory).setValidGauge(c.gauge, valid);
+        if (readFault) TrustedFactoryModel(c.factory).setValidReadRevert(c.gauge, true);
+        if (malformed) TrustedFactoryModel(c.factory).setValidMalformed(true);
+        Snap memory s = _snap(w, c.gauge);
+        vm.recordLogs();
+        (bool ok, bytes memory ret) = _paidCall(w, payer, c);
+        _expectRevertedWith(
+            ok, ret, _wantUntrusted(c.gauge), string.concat("H3_ROOT_REJECT (", why, "): canonical false")
+        );
+        _assertSnapUnchanged(s, _snap(w, c.gauge), string.concat("H3_ROOT_REJECT (", why, "): no effects"));
+        assertEq(w.ctl.addCalls(), s.ctlAdds, string.concat("H3_ROOT_REJECT (", why, "): no controller add"));
     }
 }
