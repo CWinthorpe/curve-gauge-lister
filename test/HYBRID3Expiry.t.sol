@@ -871,4 +871,301 @@ contract HYBRID3ExpiryTest is TestBase {
         assertEq(lister.totalEscrow(), 0, "aggregate liability empty");
         assertEq(token.balanceOf(address(lister)), 777e18, "donation survives, never swept");
     }
+
+    // ---------------------------------------------------------------
+    // 7. expiry-trigger week-floor accounting horizon (partial weeks)
+    // ---------------------------------------------------------------
+
+    /// @dev Storage-backed pre-attempt figures for the horizon probes below
+    /// (stack-depth relief only — the same convention the retained Settlement
+    /// horizon fixture uses for its `hFd_`/`hGauge_` fields).
+    uint256 internal h7FdBalanceBefore;
+    uint256 internal h7CoreBefore;
+    uint256 internal h7EscrowBefore;
+    uint256 internal h7CallsBefore;
+    /// @dev Refused probes that unexpectedly COMPLETED (see `_h7Reject`).
+    uint256 internal h7NaiveAdmitted;
+    /// @dev Refused probes attempted by this identity (label denominator).
+    uint256 internal h7RefusedProbes;
+
+    /// @dev Two-digit decimal rendering for the probe counters — labels only;
+    /// every counter in this identity is far below 100.
+    function _h7Num(uint256 n) private pure returns (string memory) {
+        require(n < 100, "probe counter out of label range");
+        bytes memory b = new bytes(n < 10 ? 1 : 2);
+        if (n >= 10) {
+            b[0] = bytes1(uint8(48 + n / 10));
+        }
+        b[b.length - 1] = bytes1(uint8(48 + (n % 10)));
+        return string(b);
+    }
+
+    /// @dev EXPIRY counterpart of the retained partial-week accounting-horizon
+    /// oracle (HYBRID3-SPEC.md §6.1 H3-F01 item 2 and §8.3 "New expiry
+    /// witnesses exercise the other trigger against the same FD fault matrix";
+    /// /home/winny/audits-work/hybrid3conf2/RULING.txt residual 5). Every probe
+    /// runs the expiry dispatch against a VIABLE EXPIRED ACTIVE record —
+    /// permissionless `checkpoint` at/after its own `expiryAt`, nothing yet
+    /// funded — with the shared FeeDistributor cursor armed at a NONZERO offset
+    /// from its own week floor. The coverage bound is
+    /// H = floorWeek(t) + FD_ACCOUNTING_HORIZON_WEEKS * WEEK, computed here by
+    /// independent floor arithmetic over this suite's own constants (never by
+    /// the product's `epochStart`, which is the helper under witness): H-1 and
+    /// H complete, crediting the allocator's interval-coverage buckets, while
+    /// H+1 refuses with `DistributorUnusable` before any transfer and leaves
+    /// the COMPLETE snapshot unchanged, and a refused record stays viable for
+    /// exactly one successful in-horizon retry.
+    ///
+    /// Why the offsets matter: with a partially advanced cursor the unsafe raw
+    /// span `t + 20*WEEK` admits instants the floor-relative horizon refuses.
+    /// Each such probe asserts both inequalities arithmetically before
+    /// attempting them, so the cell distinguishes the two laws instead of
+    /// agreeing with both. The aligned 40-week stale cell in
+    /// `_h4DestinationFaults` stays exactly as committed and is credited for
+    /// stale rejection only: its cursor offset is 0, where the two laws
+    /// coincide. An `epochStart(t) -> t` mutation of the product guard turns
+    /// the nonzero-offset refusals into unexpected successes — behavioral red
+    /// here — which is the same discrimination the retained pre-expiry
+    /// Settlement cell already provides for the kill trigger.
+    function test_H3_ExpiryWeekFloorHorizonIncludesPartialWeekEdges() public {
+        uint256[3] memory offsets = [uint256(0), uint256(1), WEEK - 1];
+        uint256[3] memory bases = [T0 + 10 * WEEK, T0 + 40 * WEEK, T0 + 70 * WEEK];
+        for (uint256 oi = 0; oi < 3; ++oi) {
+            uint256 offset = offsets[oi];
+            uint256 cursor = bases[oi] + offset;
+            uint256 cursorFloor = (cursor / WEEK) * WEEK;
+            assertEq(cursor - cursorFloor, offset, "cursor armed at the intended partial-week offset");
+            uint256 h = cursorFloor + 20 * WEEK;
+            // Inside the coverage horizon, including the final partial week.
+            _h7Probe(cursor, h - 1, true, "H-1 inside the horizon");
+            _h7Probe(cursor, h, true, "H at the floor-relative equality");
+            // One second outside it. For a partially advanced cursor the naive
+            // raw span is still within 20 weeks here, so only the
+            // floor-relative bound refuses the attempt.
+            if (offset != 0) {
+                assertTrue(h + 1 - cursor <= 20 * WEEK, "raw-span t+20W would admit this H+1 probe");
+                assertTrue(h + 1 - cursorFloor > 20 * WEEK, "floor-relative horizon refuses this H+1 probe");
+            }
+            _h7Probe(cursor, h + 1, false, "H+1 beyond the horizon");
+            // The exact instant the WRONG raw-span horizon would admit. At
+            // offset 1 it coincides with H+1, already probed above.
+            if (offset > 1) {
+                uint256 naiveH = cursor + 20 * WEEK;
+                assertTrue(naiveH != h + 1, "naive-horizon probe is a distinct instant");
+                assertEq(naiveH - cursor, 20 * WEEK, "raw span is exactly 20 weeks at the naive horizon");
+                assertTrue(naiveH - cursorFloor > 20 * WEEK, "floor-relative horizon refuses the naive horizon");
+                _h7Probe(cursor, naiveH, false, "t+20W, the naive horizon instant");
+            }
+        }
+        // Every refused probe really refused: no out-of-coverage expiry
+        // attempt was admitted (a raw-span `t + 20*WEEK` guard admits the
+        // nonzero-offset ones — this is the counting discriminator, and its
+        // label reports how many of the refused probes a naive horizon took).
+        assertEq(
+            h7NaiveAdmitted,
+            0,
+            string(
+                abi.encodePacked(
+                    "expiry week-floor refusals must all revert; a raw-span horizon admitted ",
+                    _h7Num(h7NaiveAdmitted),
+                    " of ",
+                    _h7Num(h7RefusedProbes),
+                    " refused probes"
+                )
+            )
+        );
+        // No probe left escrow, custody or a live record behind.
+        assertEq(lister.totalEscrow(), 0, "every probe record reached its terminal expiry state");
+        assertEq(token.balanceOf(address(lister)), 0, "no escrow stranded in the core");
+    }
+
+    /// @dev One expiry-horizon probe on its own viable expired Active record:
+    /// a fresh paid listing made exactly `when - EXPIRY` (an allowed probe is
+    /// settled AT its deadline instant) or `when - EXPIRY - 1` (a refused
+    /// probe is settled one second past it), the raw FD cursor armed at
+    /// `cursor`, then one permissionless settlement attempt by `stranger` at
+    /// `when`.
+    function _h7Probe(uint256 cursor, uint256 when, bool expectOk, string memory why) private {
+        uint256 listedAt = when - EXPIRY - (expectOk ? 0 : 1);
+        vm.warp(listedAt);
+        address g = address(new MockGauge(address(new MockERC20(18))));
+        vm.prank(payer);
+        lister.listGauge(g);
+        fd.setLastTokenTime(cursor);
+        vm.warp(when);
+        _h7AssertViableExpired(g, listedAt, cursor, when);
+        if (expectOk) {
+            _h7Allow(g, listedAt, cursor, when, why);
+        } else {
+            _h7Reject(g, listedAt, cursor, when, why);
+        }
+    }
+
+    /// @dev The preconditions the ruling requires of every expiry-horizon
+    /// probe: a genuinely expired, still-Active, fully unspent, funded record
+    /// against a positive non-future cursor — not an inactive replay, not a
+    /// pre-expiry kill, not a rejection reached for some other reason.
+    function _h7AssertViableExpired(address g, uint256 listedAt, uint256 cursor, uint256 when) private view {
+        CurveGaugeLister.Listing memory pre = lister.getListing(g);
+        assertEq(uint8(pre.status), uint8(CurveGaugeLister.Status.Active), "probe record is Active at the attempt");
+        assertEq(pre.listedAt, listedAt, "probe listedAt is the actual listing instant");
+        assertEq(pre.expiryAt, listedAt + EXPIRY, "probe expiryAt is actual+12w");
+        assertTrue(when >= pre.expiryAt, "viable expired Active: at/after its own deadline");
+        assertEq(pre.remaining, FEE, "full remainder still owed to the FD");
+        assertEq(pre.released, 0, "no quarter funded on this record");
+        assertEq(uint256(pre.epochsReleased), 0, "funded count is zero");
+        assertTrue(cursor != 0, "cursor is positive");
+        assertTrue(cursor <= when, "cursor is not in the future");
+        assertEq(fd.last_token_time(), cursor, "raw cursor armed at its partial-week offset");
+        assertTrue(when > cursor + 86400, "attempt is public-checkpoint cooldown-eligible");
+    }
+
+    /// @dev Allowed probe: the expiry branch completes in this transaction —
+    /// zero released, the whole remainder forfeited, exactly one Expired
+    /// terminal event plus accounting success, exact two-sided custody, the
+    /// cursor and accounted balance at their mandatory postconditions, and
+    /// every weekly bucket equal to its independent interval-coverage share —
+    /// followed by a pure no-op replay on both entries. Pre-attempt figures
+    /// live in storage (stack-depth relief only, the same convention the
+    /// retained Settlement horizon helper uses).
+    function _h7Allow(address g, uint256 listedAt, uint256 cursor, uint256 when, string memory why) private {
+        fd.setLastTokenTime(cursor);
+        RetentionSnap memory base = _captureRetention(g, listedAt, true);
+        assertEq(base.fdCursor, cursor, "baseline cursor is the armed one");
+        h7FdBalanceBefore = token.balanceOf(address(fd));
+        h7CoreBefore = token.balanceOf(address(lister));
+        h7EscrowBefore = lister.totalEscrow();
+        h7CallsBefore = fd.checkpointCalls();
+        vm.recordLogs();
+        vm.prank(stranger);
+        (bool ok, bytes memory ret) = address(lister).call(abi.encodeCall(CurveGaugeLister.checkpoint, (g)));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        require(ok, string(abi.encodePacked("expiry attempt should succeed inside the horizon: ", why)));
+        (uint256 releasedNow, uint256 confiscatedNow) = abi.decode(ret, (uint256, uint256));
+        assertEq(releasedNow, 0, string(abi.encodePacked("horizon probe releases nothing: ", why)));
+        assertEq(confiscatedNow, FEE, string(abi.encodePacked("horizon probe forfeits the whole remainder: ", why)));
+        assertEq(countEvents(logs, address(lister), T_ESCROW_EXPIRED), 1, "exactly one EscrowExpired");
+        assertEq(countEvents(logs, address(lister), T_ESCROW_CONFISCATED), 0, "kill reason never used by expiry");
+        assertEq(countEvents(logs, address(lister), T_FEE_CHECKPOINT_RESULT), 1, "accounting success once");
+        _h7AllowEffects(g, base, cursor, when, why);
+    }
+
+    /// @dev Tail of an allowed probe: terminal status, exact two-sided
+    /// custody deltas, the mandatory accounting postconditions, one allocator
+    /// pass, the independent interval-coverage bucket oracle and the replay
+    /// no-ops.
+    function _h7AllowEffects(address g, RetentionSnap memory base, uint256 cursor, uint256 when, string memory why)
+        private
+    {
+        assertEq(uint8(lister.getListing(g).status), uint8(CurveGaugeLister.Status.Expired), "Expired terminal");
+        assertEq(token.balanceOf(address(fd)) - h7FdBalanceBefore, FEE, "exact FD credit");
+        assertEq(h7CoreBefore - token.balanceOf(address(lister)), FEE, "exact core debit");
+        assertEq(h7EscrowBefore - lister.totalEscrow(), FEE, "liability cleared by exactly the fee");
+        assertEq(fd.last_token_time(), when, "cursor accounted to now");
+        assertEq(fd.token_last_balance(), token.balanceOf(address(fd)), "accounted balance equals actual custody");
+        assertEq(fd.checkpointCalls() - h7CallsBefore, 1, "exactly one allocator pass");
+        _h7AssertAllocation(base, cursor, when, why);
+        _h7ReplayNoOp(g);
+    }
+
+    /// @dev Refused probe: the attempt reverts with the named
+    /// unusable-destination error, emits nothing, and leaves the COMPLETE
+    /// retention snapshot (record tuple, every receipt face on both venues,
+    /// counts, custody, allowances, liability, FD cursor/accounted balance/all
+    /// 24 buckets) byte-for-byte unchanged — the allocator never ran. The same
+    /// record is then shown to stay VIABLE: an in-horizon cursor completes it
+    /// exactly once, so the refusal witnesses coverage, not a stuck state. A
+    /// refusal that instead COMPLETES is counted (not aborted on) so one run
+    /// reports every naive-horizon-admittable probe.
+    function _h7Reject(address g, uint256 listedAt, uint256 cursor, uint256 when, string memory why) private {
+        h7RefusedProbes += 1;
+        fd.setLastTokenTime(cursor);
+        RetentionSnap memory s = _captureRetention(g, listedAt, true);
+        h7CallsBefore = fd.checkpointCalls();
+        vm.recordLogs();
+        vm.prank(stranger);
+        (bool ok, bytes memory ret) = address(lister).call(abi.encodeCall(CurveGaugeLister.checkpoint, (g)));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        if (ok) {
+            // This is precisely the failure mode the unsafe raw-span horizon
+            // produces: an out-of-coverage expiry attempt completes and
+            // silently drops the allocator's uncovered tail. Count it and let
+            // the driver's tail assertion name how many such probes existed,
+            // instead of aborting on the first and hiding the rest.
+            h7NaiveAdmitted += 1;
+            return;
+        }
+        assertEq(
+            keccak256(ret),
+            keccak256(abi.encodeWithSelector(CurveGaugeLister.DistributorUnusable.selector)),
+            "refusal is the named unusable-destination error"
+        );
+        assertEq(countEvents(logs, address(lister), T_ESCROW_EXPIRED), 0, "no expiry event on the refused attempt");
+        assertEq(
+            countEvents(logs, address(lister), T_ESCROW_CONFISCATED), 0, "no confiscation event on the refused attempt"
+        );
+        assertEq(
+            countEvents(logs, address(lister), T_FEE_CHECKPOINT_RESULT), 0, "no accounting event on the refused attempt"
+        );
+        assertEq(countEvents(logs, address(lister), T_QUARTER_RELEASED), 0, "no release event on the refused attempt");
+        _assertRetention(s, true, why);
+        assertEq(fd.checkpointCalls(), h7CallsBefore, "the bounded allocator never ran for the refused attempt");
+        _h7Allow(g, listedAt, when - 2 * WEEK, when, string(abi.encodePacked("in-horizon retry after ", why)));
+    }
+
+    /// @dev Independent interval-coverage oracle for the expiry trigger's
+    /// weekly bookkeeping: the allocator apportions the whole forfeited delta
+    /// across (cursor, now] in proportion to each week bucket's COVERAGE of
+    /// that interval, truncating per bucket, within the bounded horizon.
+    /// Expectations come from floor arithmetic over the week grid and this
+    /// suite's own constants — never from the product guard or the fixture's
+    /// loop — and are compared as DELTAS against the pre-attempt 24-bucket
+    /// window, because every probe in this identity shares one destination.
+    function _h7AssertAllocation(RetentionSnap memory base, uint256 cursor, uint256 when, string memory why)
+        private
+        view
+    {
+        uint256 duration = when - cursor;
+        require(duration > 0, "allocation oracle needs a positive interval");
+        assertEq(base.fdBucketFloor, (cursor / WEEK) * WEEK, "bucket window starts at the cursor floor");
+        uint256 allocated;
+        uint256 covered;
+        uint256 pos = cursor;
+        while (pos < when) {
+            // The guard under witness only ever admits intervals the bounded
+            // allocator loop covers; needing a 21st bucket is a test misuse.
+            require(covered < 20, "probe interval exceeds the bounded allocator horizon");
+            uint256 bucket = (pos / WEEK) * WEEK;
+            uint256 upto = when < bucket + WEEK ? when : bucket + WEEK;
+            uint256 share = (FEE * (upto - pos)) / duration;
+            assertEq(
+                fd.tokens_per_week(bucket) - base.fdBuckets[covered],
+                share,
+                string(abi.encodePacked("bucket credit equals coverage share: ", why))
+            );
+            allocated += share;
+            covered += 1;
+            pos = upto;
+        }
+        assertTrue(allocated <= FEE, "coverage shares never exceed the delta");
+        assertTrue(FEE - allocated < covered, "unallocated remainder is per-bucket rounding dust only");
+        // Every window bucket outside the interval — including the week after
+        // `now` — is untouched.
+        for (uint256 i = covered; i < 24; ++i) {
+            assertEq(
+                fd.tokens_per_week(base.fdBucketFloor + i * WEEK) - base.fdBuckets[i],
+                0,
+                string(abi.encodePacked("week outside the interval untouched: ", why))
+            );
+        }
+    }
+
+    /// @dev Post-completion replays are pure no-ops on both settlement entries
+    /// (no second payment, no second terminal event).
+    function _h7ReplayNoOp(address g) private {
+        (uint256 r2, uint256 c2) = lister.checkpoint(g);
+        assertEq(r2 + c2, 0, "replay checkpoint is a no-op");
+        assertEq(lister.confiscate(g), 0, "replay confiscate is a no-op");
+        assertEq(uint8(lister.getListing(g).status), uint8(CurveGaugeLister.Status.Expired), "stays Expired");
+    }
 }
