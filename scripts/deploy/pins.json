@@ -32,8 +32,8 @@
   "campaignRemoteManager": "0x53aD4Cd1F1e52DD02aa9FC4A8250A1b74F351CA2",
   "votemarketRemote": "0x8c2c5A295450DDFf4CB360cA73FCCC12243D14D9",
   "canonicalController": "0x2F50D538606Fa9EDD2B11E2446BEb18C9D5846bB",
-  "router": "UNSELECTED",
-  "routerSelected": false,
+  "router": "0x81bce669b6c72a46a9eee42525ef7d1b32bef6f8",
+  "routerSelected": true,
   "votiumBps": 10000,
   "expected": {
     "crvUSDDecimals": 18,

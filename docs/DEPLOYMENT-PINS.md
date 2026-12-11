@@ -2,6 +2,17 @@
 
 Prospective Ethereum-mainnet configuration. These are intended pins and historical verification anchors, not a claim of current deployment readiness. Reverify all addresses, code/source identities, roles and mutable policies at a newly recorded fixed block and again before opening paid admission. Keep the test fork pin separate and unchanged.
 
+## Deployed and verified on Ethereum mainnet (recorded 2026-12-11 UTC)
+
+| Role | Address | Creation tx | Explorer |
+| --- | --- | --- | --- |
+| Router R (GaugeControllerAdmin) | `0x81Bce669b6c72A46A9EEE42525eF7D1B32BEF6F8` | `0xa3d53def114f480298229844…` | verified |
+| Votium adapter | `0x8EAcC36f6C20C3c8c2317F3cef20d7C5E327dc2c` | `0x8f4ed99ac31b835697ca7fc1…` | verified |
+| VoteMarket adapter (dormant, 0% share) | `0x31E30107A136E941567612105E7Fc8D988FA0E7c` | `0x6ac88e6d3c36fadcff64e4b5…` | verified |
+| CurveGaugeLister L | `0x2066A0fe141218e05e0e559351C8DF887D9Ae5C5` | `0xe4582a420c24e2b5911ea2ac…` | verified |
+
+Deployed from the accepted candidate `9f851eb56b5036654b7e77d7cb213234b49b466c` (bytecode parity PASS against the audited receipt). Post-deploy attestation: 39/41 cells PASS; the two open cells are exactly the adapters' write-once owner bindings to L, which only the adapter owner D (`0x40907540d8a6C65c637785e8f8B742ae6b0b9968`) can execute through the approved governance transport — the deploy batch emitted the complete `(target, 0, calldata)` bind tuples for that purpose. L is paused, owner D, `controller_` = R, fee 10,000 crvUSD, split 100% Votium / 0% VoteMarket. Nothing here constitutes seating, unpause, or governance consent.
+
 ## Intended constructor dependencies
 
 | Role | Address / value |
