@@ -76,7 +76,7 @@ This is a deliberate safety-versus-liveness choice: permissionless settlement, t
 
 ## Review boundary and references
 
-Not deployed. The current candidate's review defines the no-bounty amendment and the release gates; implementation acceptance must bind the actual release commit and fresh test/ABI/size receipts. Earlier reviews and test totals apply to their original candidates only. The previous product/proposal is preserved at `e18bee54c08832dd7fd6d0a11932290155bf9178` for the public audit trail.
+Deployed and explorer-verified on Ethereum mainnet 2026-12-11 from accepted candidate 9f851eb (see docs/DEPLOYMENT-PINS.md for the four addresses and creation receipts). Seating proceeds as one atomic governance proposal bound to CallsScript hash 0xd309b17897717ac4b901d6da5fdbee3c9e369a0112ca1f765ae160e7040d0fae. Earlier reviews and test totals apply to their original candidates only. The previous product/proposal is preserved at `e18bee54c08832dd7fd6d0a11932290155bf9178` for the public audit trail.
 
 - Repository: https://github.com/CWinthorpe/curve-gauge-lister
 - Authority, gates and the exact ABI manifest: the candidate-bound release evidence package (normative plan, ABI/layout manifest, witness inventory, dependency and acceptance receipts), held by the project owner and producible on demand
