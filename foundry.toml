@@ -1,6 +1,7 @@
 [profile.default]
 src = "contracts"
 test = "test"
+script = "scripts"
 out = "out"
 optimizer = true
 optimizer_runs = 200
@@ -9,6 +10,26 @@ solc_version = "0.8.30"
 # Release-gate builds carry the recursive storage layout so shared ABI tests
 # read fresh candidate artifacts (HYBRID3 §8.5 G0).
 extra_output = ["storageLayout"]
+# h3deploy package: pin loading + rehearsal fixtures. Read the committed
+# pins file; write rehearsal pins and receipts under gitignored paths.
+# NOTE: declaring fs_permissions restricts ALL cheatcode file access to the
+# listed paths, so the pre-existing `out` read used by the compiled-ABI
+# tests must stay listed explicitly.
+[[profile.default.fs_permissions]]
+access = "read"
+path = "out"
+
+[[profile.default.fs_permissions]]
+access = "read"
+path = "scripts/deploy"
+
+[[profile.default.fs_permissions]]
+access = "read-write"
+path = "cache"
+
+[[profile.default.fs_permissions]]
+access = "read-write"
+path = "scripts/deploy"
 
 [profile.fork]
 test = "fork"

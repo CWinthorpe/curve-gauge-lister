@@ -8,3 +8,7 @@ out-fork/
 cache-fork/
 plans/
 review/
+scripts/deploy/deployed.json
+scripts/deploy/router-deployed.json
+cache/h3deploy-*.json
+broadcast/

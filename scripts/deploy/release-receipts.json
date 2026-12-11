@@ -1,0 +1,96 @@
+{
+ "$comment": [
+  "Bytecode-parity receipt for the h3deploy package. Bytecode hashes were",
+  "produced by scripts/deploy/bytecode-parity.sh's own build route",
+  "(forge build --json, FOUNDRY_PROFILE=default, isolated out/cache under",
+  "TMPDIR) against this tree; contracts/ here is byte-identical to accepted",
+  "candidate 9f851eb (git tree f0b6e614a2e78fd0c24124c509b2002db68877c0), so",
+  "these hashes ARE the audited artifact hashes for the batch products.",
+  "Primary external anchors (conf3 manifest, recorded at acceptance):",
+  "candidate 9f851eb, root git tree 1b60095e96f2f8c283bad227fafd08426f5fd4b5,",
+  "tracked-tree sha256 03ae201fd4b7309171eabddb31af1e2ff5ec4876c3fa53b07fe1c5f1a7215d94",
+  "(logs/hybrid3-conf3.log, owner-local). The brief-cited receipts directory",
+  "~/audits-work/hybrid3gate/receipts is ABSENT on the build host: when it",
+  "reappears, bytecode-parity.sh additionally compares against it and any",
+  "disagreement is fail-closed. The brief's 'tree sha 9a1e799847653bea...' prefix",
+  "matches none of the locally verifiable anchors and is recorded as such."
+ ],
+ "candidate_commit": "9f851eb56b5036654b7e77d7cb213234b49b466c",
+ "contracts_tree_sha": "f0b6e614a2e78fd0c24124c509b2002db68877c0",
+ "conf3_anchors": {
+  "root_git_tree_sha": "1b60095e96f2f8c283bad227fafd08426f5fd4b5",
+  "tracked_tree_sha256": "03ae201fd4b7309171eabddb31af1e2ff5ec4876c3fa53b07fe1c5f1a7215d94",
+  "ruling": "/home/winny/audits-work/hybrid3conf3/RULING.txt",
+  "log": "logs/hybrid3-conf3.log"
+ },
+ "compiler": {
+  "solc": "0.8.30+commit.73712a01",
+  "evm_version": "paris",
+  "optimizer_enabled": true,
+  "optimizer_runs": 200,
+  "via_ir": false,
+  "libraries": {},
+  "metadata_bytecode_hash": "ipfs"
+ },
+ "runtime_size_ceilings": {
+  "GaugeControllerAdmin_runtime_bytes_max": 24576,
+  "GaugeControllerAdmin_initcode_with_two_address_args_max": 49152
+ },
+ "external_receipts_dir": "/home/winny/audits-work/hybrid3gate/receipts",
+ "production_artifacts": {
+  "CurveGaugeLister": {
+   "file": "contracts/CurveGaugeLister.sol",
+   "creation_bytecode_keccak": "0x7cbc576e1c41ba870f45e2b44345baa8233f8aeb5c937f377e016d870178c539",
+   "runtime_bytecode_keccak": "0xfbb04cc6009e40f721c7c254ed6529cb84f9aa16806fff589818ce769ea79fa5",
+   "creation_bytes": 14895,
+   "runtime_bytes": 12732
+  },
+  "VotiumAdapter": {
+   "file": "contracts/adapters/VotiumAdapter.sol",
+   "creation_bytecode_keccak": "0x4bef2ea25e0b5cb4b156420a0dafaf0c960ca38f9fa993e618a2956be98895f0",
+   "runtime_bytecode_keccak": "0x81fa771c2617bcb74f34f659aa5d0bc6acd317f72fcac2a4a431e40d3d0e1936",
+   "creation_bytes": 5468,
+   "runtime_bytes": 4949
+  },
+  "VoteMarketAdapter": {
+   "file": "contracts/adapters/VoteMarketAdapter.sol",
+   "creation_bytecode_keccak": "0xe60a579506d2506981c5e6f97c5ed47efd3f7563c077b1126cff574f03388482",
+   "runtime_bytecode_keccak": "0xc414569bb0e14917e2621461b5d9ff2564de33f890cd783ab09151f36ca75173",
+   "creation_bytes": 7727,
+   "runtime_bytes": 7136
+  },
+  "GaugeControllerAdmin": {
+   "file": "contracts/GaugeControllerAdmin.sol",
+   "creation_bytecode_keccak": "0x0753460f84dd8281c0a29894dd63b69676df87c761dac6fd79f65d4d3e333168",
+   "runtime_bytecode_keccak": "0x65b29f24e3f334fccbecf0a6d88781cd74e42afb5c542ac8e39c314bd92310c9",
+   "creation_bytes": 4326,
+   "runtime_bytes": 3806
+  }
+ },
+ "contracts_file_sha256": {
+  "contracts/CurveGaugeLister.sol": "e877b9654170f5dd401e324b5dab00265d0e65b62cece983ad555109dc28c3dd",
+  "contracts/GaugeControllerAdmin.sol": "06548ff4cac6090c1e5571f88625711d65aa073d2a85c02b2963feec324a18ca",
+  "contracts/adapters/VoteMarketAdapter.sol": "7e7c46bc649c3ab6972fccc4bbe9b2f9f3b3dc3f04bef43e8d2fde7c65b58fdd",
+  "contracts/adapters/VotiumAdapter.sol": "a8fdb6b283b6aef00637836e587980606c00ab9a3736411c9fa6d88bff60bf15",
+  "contracts/interfaces/ICampaignRemoteManager.sol": "4d45eb62d4776b6cbe75ade6d6a7b5756a827972f60e7ef50bff52957e866c4d",
+  "contracts/interfaces/ICurveGauge.sol": "260a151edc2ec843786ff1f9a22c20317da4a83036eeee4aa161fd485a0b4379",
+  "contracts/interfaces/IERC20Minimal.sol": "e3ecb2771eafd14488e2303e9beef440e802cdada089f7ac4ca974e001e1b7b7",
+  "contracts/interfaces/IFeeDistributor.sol": "305f85f7d99632d81792ece0885077b4b13ef50b329ce6b6c70147cc9514ae52",
+  "contracts/interfaces/IIncentivePlatform.sol": "7a644bad62f0125e16a66a2b61fc749db70d0ecb8f42a8e1e9156b5c36cf7a03",
+  "contracts/interfaces/IListingController.sol": "63609b6351185b024342f6aa31301165bffed09468ec9888916c413ecda50302",
+  "contracts/interfaces/ITrustedGaugeValidator.sol": "ae5ad134c537837540dd40fb51e9bcfe26cf9e194d86a3d08596282d11b26c95",
+  "contracts/interfaces/IVotiumV2.sol": "9e845cefb1bdd06500ee2460a9ead14a364efbb9f58f3332612bb6515e162842",
+  "contracts/libraries/AdapterCustody.sol": "a5d0d05d12b1f039af9cae1f6db027c08ba59a799e404679682d80266704788b",
+  "contracts/libraries/AdapterOwnable.sol": "76e10b2db0273382630ee44e9fdc0926887d6a4c7ad8fcb9c02e41ae776278a5",
+  "contracts/libraries/CurveWeek.sol": "5e9bf37eb363c3422f9670728748702cf14628ed0981e7d89093e852d3ace9f7",
+  "contracts/libraries/SafeToken.sol": "99f608a32758d0e733524b490dd94b43f136c06f9c03e9decdcabe79ff905447",
+  "contracts/mocks/MockCampaignRemoteManager.sol": "67752fb97d394a71dce2594dcc6ac9e8d300e8e4e0972d2332530fd2c9252104",
+  "contracts/mocks/MockERC20.sol": "6d540ec7b8309417263bc4e871b6205a9438fee41a7fc80f8274c20391625c8a",
+  "contracts/mocks/MockFeeDistributor.sol": "1ec5aa8c3580fb71cdf6dd13e61d5c4a80ea1c14cd15d8f37a9e6430028ee5ce",
+  "contracts/mocks/MockGauge.sol": "acecc3cb0fb8f5fac88bbb32a63701d6850f17c5f896c55c200210c11d675ad3",
+  "contracts/mocks/MockIncentivePlatform.sol": "e1667ee9b86ab18ad69f8e867bdc0a8aecb9668a562fbc58d1083901d744ef01",
+  "contracts/mocks/MockListingController.sol": "db59f4db3feefbd4d9235f6d8b1a52488cb6332f840b92892a786006df8b9246",
+  "contracts/mocks/MockPool.sol": "7b829f6e1d24c15496c117727872b2cc9ca1d2b1ce1144d0bc4fd18183de47aa",
+  "contracts/mocks/MockVotiumV2.sol": "1784af453875f6a5e049aabceda95a761b3c1454326b0ccd0673c90ed367b65a"
+ }
+}
