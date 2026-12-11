@@ -460,9 +460,16 @@ contract H3DeployBatchTest is TestBase {
         assertEq(hvm.parseJsonAddress(json, ".campaignRemoteManager"), DOC_CRM, "pins CRM");
         assertEq(hvm.parseJsonAddress(json, ".votemarketRemote"), DOC_VM_REMOTE, "pins VoteMarket remote");
         assertEq(hvm.parseJsonAddress(json, ".canonicalController"), DOC_C, "pins canonical C");
-        require(!hvm.parseJsonBool(json, ".routerSelected"), "router must stay unselected in the package");
-        string memory routerField = abi.decode(bytes(hvm.parseJson(json, ".router")), (string));
-        require(keccak256(bytes(routerField)) == keccak256(bytes("UNSELECTED")), "router UNSELECTED sentinel");
+        // h3deploy (2026-12-11) recorded the selected, deployed and
+        // explorer-verified router; the committed package pins reflect that
+        // state. The UNSELECTED sentinel remains exercised by the scratch
+        // HOLD fixtures below (test_Batch_Hold_When_Router_UNSELECTED).
+        require(hvm.parseJsonBool(json, ".routerSelected"), "router selected in the deployed package");
+        assertEq(
+            hvm.parseJsonAddress(json, ".router"),
+            0x81Bce669b6c72A46A9EEE42525eF7D1B32BEF6F8,
+            "pins router == deployed R"
+        );
         assertEq(hvm.parseJsonUint(json, ".votiumBps"), 10_000, "launch 100/0");
         assertEq(hvm.parseJsonAddress(json, ".expected.feeDistributorToken"), DOC_CRVUSD, "FD token expectation");
         assertEq(hvm.parseJsonUint(json, ".expected.week"), 604_800, "week expectation");
